@@ -1,0 +1,4 @@
+# ESR linear, pistoning: +-0.01, Phase 2, 3 Seeds
+ESR/linear/2026-10-20/05-58-51  # seed 1
+ESR/linear/2026-11-23/05-15-59  # seed 2
+ESR/linear/2026-11-23/16-29-17  # seed 3

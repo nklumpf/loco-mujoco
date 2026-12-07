@@ -1,22 +1,22 @@
 """
-Achsen-Test fuer --socket_pos / --socket_ori: Tabelle + ein Bild pro Offset.
+Axis test for --socket_pos / --socket_ori: Table + one image per offset.
 
-Der Env wird wie in eval_esr.py gebaut (Offsets ueber domain_randomization_params mit
-festen Bereichen [v, v]), mit festem Key resettet und danach --settle_steps Schritte mit
-Null-Aktion gefahren (der Offset wird evtl. erst im step wirksam). Baseline und Offset
-starten mit identischer qpos, der Unterschied ist also der Alignment-Offset.
+The environment is built as in eval_esr.py (offsets via domain_randomization_params with
+fixed ranges [v, v]), reset with a fixed key, and then --settle_steps steps are run with
+zero action (the offset may not take effect until the step). Baseline and offset
+start with identical qpos, so the difference is the alignment offset.
 
-Ausgabe:
-  1) Tabelle: Verschiebung [mm] und Drehung [deg] der Prothese (talus_r) in anatomischen
-     Richtungen (vorne, oben, rechts).
-  2) Pro Offset ein PNG (Seite / Front / Oben) mit Overlay:
-        ROT   = nur Baseline,   CYAN = nur Offset,   GRAU = identisch.
+Output:
+  1) Table: Displacement [mm] and rotation [deg] of the prosthesis (talus_r) in anatomical
+     directions (front, up, right) .
+  2) For each offset, a PNG (side / front / top) with an overlay:
+        RED   = baseline only,   CYAN = offset only,   GRAY = identical.
 
-Aufruf:
-    python test_alignment_axes.py --path outputs/<datum>/<zeit>/PPOJax_saved.pkl
+Command:
+    python -m esr_gait.scripts.alignment.test_alignment_axes --path outputs/<date>/<time>/PPOJax_saved.pkl
 """
 import os
-os.environ.setdefault("MUJOCO_GL", "egl")   # headless wie in eval_esr.py
+os.environ.setdefault("MUJOCO_GL", "egl")   # headless like in eval_esr
 
 import argparse
 
@@ -34,19 +34,19 @@ from scipy.spatial.transform import Rotation as R
 from loco_mujoco import TaskFactory
 from loco_mujoco.algorithms import PPOJax
 
-# Namen wie in eval_esr.py
-POSE_BODY = "talus_r"               # Koerper, dessen Verschiebung/Drehung ausgegeben wird
-HEEL_GEOM = "esr_heel_contact_r"    # nur fuer die Richtung "vorne"
+# Names like in eval_esr.py
+POSE_BODY = "talus_r"               # Body, whose displacement/rotation is reported
+HEEL_GEOM = "esr_heel_contact_r"    # only for the direction "front"
 TOE_GEOM = "esr_toe_contact_r"
 
 parser = argparse.ArgumentParser()
-parser.add_argument("--path", type=str, required=True, help="Pfad zur PPOJax_saved.pkl")
-parser.add_argument("--pos_step", type=float, default=0.05, help="Positionsoffset [m]")
-parser.add_argument("--ori_step", type=float, default=0.30, help="Orientierungsoffset [rad?]")
-parser.add_argument("--settle_steps", type=int, default=1, help="env.step mit Null-Aktion nach dem Reset")
-parser.add_argument("--plus_only", action="store_true", help="nur positive Vorzeichen (schneller)")
-parser.add_argument("--out", type=str, default="alignment_views", help="Ausgabeordner fuer die Bilder")
-parser.add_argument("--dist", type=float, default=1.0, help="Kameraabstand [m]")
+parser.add_argument("--path", type=str, required=True, help="Path to PPOJax_saved.pkl")
+parser.add_argument("--pos_step", type=float, default=0.05, help="Positional Offset [m]")
+parser.add_argument("--ori_step", type=float, default=0.30, help="Orientational Offset [rad?]")
+parser.add_argument("--settle_steps", type=int, default=1, help="env.step with Zero-Action after Reset")
+parser.add_argument("--plus_only", action="store_true", help="only positive sign (faster)")
+parser.add_argument("--out", type=str, default="plots/alignment_views", help="Output folder for the images")
+parser.add_argument("--dist", type=float, default=1.0, help="Camera distance [m]")
 args = parser.parse_args()
 os.makedirs(args.out, exist_ok=True)
 
@@ -61,7 +61,7 @@ rand_type = config.randomization_config["randomization_type"]
 
 
 def reset_pose(socket_pos, socket_ori):
-    """Env bauen (wie eval_esr.py), resetten, settle-Schritte, Pose + MjData zurueckgeben."""
+    """Env build (like in eval_esr.py), reset, settle steps, pose + MjData return."""
     dr_params = {
         "randomize_prosthesis_dof_damping": False,
         "prosthesis_dof_damping_range": {},
@@ -86,7 +86,7 @@ def reset_pose(socket_pos, socket_ori):
     mj_model = env._model
     env = PPOJax._wrap_env(env, config.experiment)
 
-    keys = jax.random.split(jax.random.key(0), 2)[1:]   # gleicher Key wie eval_esr.py
+    keys = jax.random.split(jax.random.key(0), 2)[1:]   # same Key as in eval_esr.py
     _, state = env.reset(keys)
 
     try:
@@ -96,7 +96,7 @@ def reset_pose(socket_pos, socket_ori):
     for _ in range(args.settle_steps):
         *_, state = env.step(state, jnp.zeros((1, n_act)))
 
-    # Batch-Dimension (1) entfernen und in ein normales MjData kopieren (fuer Auslesen + Rendern)
+    # remove Batch-Dimension (1) and copy into a normal MjData (for reading + rendering)
     data0 = jax.tree.map(lambda x: x[0] if hasattr(x, "ndim") and x.ndim > 0 else x, state.data)
     d = mujoco.MjData(mj_model)
     mjx.get_data_into(d, mj_model, data0)
@@ -116,12 +116,12 @@ def reset_pose(socket_pos, socket_ori):
 
 
 def anatomical_frame(base):
-    """Zeilen: vorne, oben, rechts (Weltvektoren), aus Gravitation und Ferse->Zeh der Baseline."""
+    """Lines: front, top, right (world vectors), from gravity and heel->toe of the baseline."""
     up = base["up"]
     fwd = base["toe"] - base["heel"]
     fwd = fwd - up * np.dot(fwd, up)
     fwd /= np.linalg.norm(fwd)
-    right = np.cross(fwd, up)          # vorne x oben = rechts
+    right = np.cross(fwd, up)          # front x top = right
     return np.stack([fwd, up, right])
 
 
@@ -130,20 +130,20 @@ def az_of(v):
 
 
 class Viewer:
-    """Rendert Seite / Front / Oben um die Prothese herum (setzt Welt-z als oben voraus)."""
+    """Renders side / front / top view around the prosthesis (sets world-z as top)."""
 
     def __init__(self, base, F):
         if abs(base["up"][2]) < 0.99:
-            raise RuntimeError("Welt-'oben' ist nicht die z-Achse -> Kamerawinkel in Viewer anpassen.")
+            raise RuntimeError("World-'top' is not the z-axis -> adjust camera angle in Viewer.")
         fwd, _, right = F
         self.lookat = base["pos"] + base["up"] * 0.15
-        # (Name, Azimut, Elevation) -- Blickrichtung der Kamera
-        self.views = [("Seite (von rechts)", az_of(-right), 0.0),
-                      ("Front (von vorne)", az_of(-fwd), 0.0),
-                      ("Oben (Zeh = oben im Bild)", az_of(fwd), -89.0)]
+        # (Name, Azimut, Elevation) -- view direction of the camera
+        self.views = [("Side (from the right)", az_of(-right), 0.0),
+                      ("Front (from the front)", az_of(-fwd), 0.0),
+                      ("Top (Toe = top in the image)", az_of(fwd), -89.0)]
         self.renderer = mujoco.Renderer(base["model"], height=480, width=640)
         self.opt = mujoco.MjvOption()
-        self.opt.flags[mujoco.mjtVisFlag.mjVIS_TENDON] = False   # Muskel-Clutter ausblenden
+        self.opt.flags[mujoco.mjtVisFlag.mjVIS_TENDON] = False   # Muscle clutter hide
 
     def render(self, d):
         imgs = []
@@ -179,7 +179,7 @@ if __name__ == "__main__":
     signs = (+1,) if args.plus_only else (+1, -1)
 
     cases = []
-    for idx, ax in ((0, "x"), (1, "z")):            # socket_pos hat nur x und z
+    for idx, ax in ((0, "x"), (1, "z")):            # socket_pos only x and z
         for s in signs:
             pos = list(zero2)
             pos[idx] = s * args.pos_step
@@ -190,8 +190,8 @@ if __name__ == "__main__":
             ori[idx] = s * args.ori_step
             cases.append((f"ori {ax} {s * args.ori_step:+.2f}", zero2, ori))
 
-    print(f"{POSE_BODY}: Verschiebung [mm] und Drehung [deg], jeweils (vorne, oben, rechts)")
-    print(f"{'Offset':<16}{'Verschiebung [mm]':<34}{'Drehung [deg]'}")
+    print(f"{POSE_BODY}: Displacement [mm] and Rotation [deg], respectively (front, top, right)")
+    print(f"{'Offset':<16}{'Displacement [mm]':<34}{'Rotation [deg]'}")
     for label, pos, ori in cases:
         out = reset_pose(pos, ori)
         d, rot = measure(base, out, F)
@@ -205,10 +205,10 @@ if __name__ == "__main__":
             a.set_title(name)
             a.axis("off")
         fig.suptitle(f"{label}   |   rot = Baseline, cyan = Offset   |   "
-                     f"Verschiebung [mm] (v,o,r): {np.round(d, 1)}   Drehung [deg] (v,o,r): {np.round(rot, 1)}",
+                     f"Displacement [mm] (v,o,r): {np.round(d, 1)}   Rotation [deg] (v,o,r): {np.round(rot, 1)}",
                      fontsize=9)
         fig.tight_layout()
         fname = label.replace(" ", "_").replace("+", "p").replace("-", "m") + ".png"
         fig.savefig(os.path.join(args.out, fname), dpi=120)
         plt.close(fig)
-    print(f"\nBilder gespeichert in: {os.path.abspath(args.out)}")
+    print(f"\nImages saved in: {os.path.abspath(args.out)}")

@@ -1,204 +1,42 @@
 """
-Main evaluation script for ESR/SACH prosthesis simulations.
-
-This module orchestrates the full gait-analysis pipeline and depends on:
-    - analysis_core.py  (cycle detection, normalization, ROM, phase shifts,
-                         literature loading, mean/std computation)
-    - symmetry.py       (GRF smoothing, contact detection, HS/TO events,
-                         stance/swing %, step length, symmetry metrics)
-
-main_eval loads raw joint/GRF data, trims transients, detects gait cycles,
-computes normalized mean/std curves, compares signals against digitized
-literature (Pearson r, CCC, RMSE), and generates ROM, GRF, and symmetry
-metrics. All results are exported as per-run CSV files plus a central
-summary for cross-run comparison.
+Script for analyzing a previously saved raw_joint_data.csv run.
+Run like this: 
+    python -m esr_gait.scripts.pipeline.analyze_run --path plots/ESR/linear/2026-11-16/22-29-13/raw_joint_data.csv
 """
-
 
 import os
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
 
-from analysis_core import (
-    parse_args,
-    get_plot_dir,
-    find_latest_run_dir,
-    load_literature,
-    get_literature_knee_peak,
-    detect_knee_cycles,
-    trim_cycles,
-    joint_stats,
-    apply_phase_shift,
-    compute_mean_std,
-    plot_into_axis,
-    compute_rom_stats,
-    should_flip,
-    N_POINTS,
-    HIP_EXTRA_SHIFT,
-    RUN_DIAGNOSTICS,
-    run_sign_shift_diagnostics,
-    PHASE_SHIFT,
-    BODY_MASS_KG,
-    )
-
-from symmetry import (
-    run_symmetry_analysis,
-    smooth_grf, 
-    detect_contact,
-    detect_events,
-    GRF_THRESHOLD)
-
-from symmetry import trim_cycles as trim_grf_events
-
-# =============================================================================
-# single, deduplicated set of literature-comparison helpers (previously
-# duplicated 2-3x across active + commented-out blocks in this file).
-def concordance_correlation_coefficient(sim, lit):
-    """
-    Lin's CCC (1989) -- unlike Pearson r, this also penalizes offset/scale
-    differences between the two curves, not just shape similarity.
-    """
-    if np.std(sim) < 1e-9 or np.std(lit) < 1e-9:
-        return np.nan
-    r = np.corrcoef(sim, lit)[0, 1]
-    mean_sim, mean_lit = np.mean(sim), np.mean(lit)
-    var_sim, var_lit = np.var(sim), np.var(lit)
-    denom = var_sim + var_lit + (mean_sim - mean_lit) ** 2
-    if denom < 1e-12:
-        return np.nan
-    return float((2 * r * np.sqrt(var_sim) * np.sqrt(var_lit)) / denom)
-
-
-def compare_signal_to_literature(sim_mean, gait_x, lit_y, x_grid):
-    """
-    Compares a simulated mean curve (already sampled on x_grid, 0-100% GC)
-    against a literature curve (gait_x, lit_y) that may only cover a SUBSET
-    of the gait cycle -- e.g. GRF literature is often stance-phase only
-    (0-60% GC), not the full cycle.
-
-    Restricting the comparison to the x_grid points actually covered by the
-    literature's own domain avoids a silent bug: np.interp does not
-    extrapolate outside its input range, it CLAMPS to the boundary value.
-    Comparing a full 0-100% simulation curve against a stance-only
-    literature curve interpolated naively would silently compare the
-    swing-phase simulation against a flat line held at the last stance
-    value, corrupting every metric below. This affects ANY digitized curve
-    that doesn't span the full cycle, not just GRF.
-
-    Returns a dict of metrics plus how much of the gait cycle was actually
-    covered, for transparency in the exported CSV.
-    """
-    domain_min, domain_max = float(np.min(gait_x)), float(np.max(gait_x))
-    mask = (x_grid >= domain_min) & (x_grid <= domain_max)
-
-    sim = np.asarray(sim_mean)[mask]
-    lit = np.interp(x_grid[mask], gait_x, lit_y)
-
-    if np.std(sim) > 1e-9 and np.std(lit) > 1e-9:
-        pearson_r = float(np.corrcoef(sim, lit)[0, 1])
-    else:
-        pearson_r = np.nan
-
-    return {
-        "Pearson_r": pearson_r,
-        "CCC": concordance_correlation_coefficient(sim, lit),
-        "RMSE_vs_literature": float(np.sqrt(np.mean((sim - lit) ** 2)))}
-
-
-def signal_unit(label):
-    if "angle" in label.lower():
-        return "angle_deg"
-    elif "moment" in label.lower():
-        return "moment_Nm_kg"
-    elif "power" in label.lower():
-        return "power_W_kg"
-    elif "grf" in label.lower():
-        return "grf"
-    return "other"
-
-def save_curve_csv(plot_dir, name, x, sim_mean, sim_std=None, lit=None, extra=None, xname="gait_cycle"):
-    """
-    Speichert eine Vergleichskurve als CSV fuer pgfplots. Die Literaturkurve wird aufs
-    Simulationsraster interpoliert; ausserhalb ihres Definitionsbereichs steht 'nan'.
-    """
-    out_dir = os.path.join(plot_dir, "plot_data")
-    os.makedirs(out_dir, exist_ok=True)
-    x = np.asarray(x, dtype=float)
-    data = {xname: x, "sim_mean": np.asarray(sim_mean, dtype=float)}
-    if sim_std is not None:
-        data["sim_lower"] = data["sim_mean"] - np.asarray(sim_std, dtype=float)
-        data["sim_upper"] = data["sim_mean"] + np.asarray(sim_std, dtype=float)
-    if lit is not None:
-        data["literature"] = np.interp(x, lit[0], lit[1], left=np.nan, right=np.nan)
-    for key, values in (extra or {}).items():
-        data[key] = np.asarray(values, dtype=float)
-    pd.DataFrame(data).to_csv(os.path.join(out_dir, f"{name}.csv"),
-                              index=False, float_format="%.5g", na_rep="nan")
-
-def extract_stance_normalized_cycles(grf_raw, n_points=101):
-    """
-    Schneidet aus dem rohen GRF-Signal jeden Stance-Abschnitt (Heel-Strike
-    bis nächster Toe-Off) heraus und resampled ihn auf ein gemeinsames
-    0-100%-Stance-Gitter -- dieselbe Konvention, in der die Literaturkurve
-    bereits vorliegt. Kein Reskalieren der Literatur nötig.
-    """
-    grf_smooth = smooth_grf(grf_raw)
-    contact = detect_contact(grf_smooth, GRF_THRESHOLD)
-    hs, to = detect_events(contact)
-    hs, to = trim_grf_events(hs, to)
-
-    curves = []
-    for h in hs:
-        to_candidates = to[to > h]
-        if len(to_candidates) == 0:
-            continue
-        t = to_candidates[0]
-        if t - h < 5:
-            continue
-        segment = grf_raw[h:t]
-        x_orig = np.linspace(0, 100, num=len(segment))
-        x_new = np.linspace(0, 100, num=n_points)
-        curves.append(np.interp(x_new, x_orig, segment))
-
-    return np.asarray(curves) if curves else np.empty((0, n_points))
-
-
-def rescale_and_pad_stance_only_literature(gait_x, lit_y, stance_end_pct, drop_width_pct=1.0):
-    """
-    gait_x läuft 0-100 als % der STANDPHASE (nicht % des Gangzyklus) --
-    typisch für digitalisierte reine GRF-Abbildungen, da die
-    Schwungphasen-Kraft trivial ~0 ist und oft gar nicht mit abgebildet wird.
-
-    stance_end_pct: der Anteil der Standphase am GESAMTEN Gangzyklus, in %
-    (z.B. 62.0 für "Stance = 62% des GC"). Dieser Wert kommt DIREKT aus der
-    Literaturquelle (steht praktisch immer als Text im Paper), NICHT aus
-    deiner eigenen Simulation -- du positionierst eine bereits vorhandene,
-    digitalisierte Kurve auf dem gemeinsamen 0-100%-GC-Raster, unter
-    Verwendung DIESER Studie eigenem Stance/Swing-Split, nicht deinem.
-    """
-    gait_x = np.asarray(gait_x, dtype=float)
-    lit_y = np.asarray(lit_y, dtype=float)
-
-    # 0-100 (relativ zur Standphase) -> 0-stance_end_pct (relativ zum GC)
-    gait_x_rescaled = gait_x * (stance_end_pct / 100.0)
-
-    drop_end = min(stance_end_pct + drop_width_pct, 100.0)
-    x_pad = np.array([drop_end, 100.0])
-    y_pad = np.array([0.0, 0.0])
-    return np.concatenate([gait_x_rescaled, x_pad]), np.concatenate([lit_y, y_pad])
-
+from esr_gait.analysis.config import BODY_MASS_KG
+from esr_gait.analysis.gait import (
+    parse_args, get_plot_dir, find_latest_run_dir, load_literature,
+    get_literature_knee_peak, detect_knee_cycles, trim_cycles, joint_stats,
+    apply_phase_shift, compute_mean_std, compute_rom_stats, should_flip,
+    N_POINTS, HIP_EXTRA_SHIFT, RUN_DIAGNOSTICS, run_sign_shift_diagnostics,
+    PHASE_SHIFT, extract_stance_normalized_cycles, rescale_and_pad_stance_only_literature,
+)
+from esr_gait.analysis.metrics import concordance_correlation_coefficient, compare_signal_to_literature, signal_unit
+from esr_gait.analysis.io import save_curve_csv
+from esr_gait.analysis.plotting import plot_into_axis
+from esr_gait.analysis.symmetry import run_symmetry_analysis
 
 def main():
     global PHASE_SHIFT
-
     args = parse_args()
 
-    # NOTE: the raw_joint_data.csv now uses IDENTICAL column names for both ESR and SACH runs (ankle_right_angle_deg, ankle_right_moment, ...).
-    # is_esr is only used here to decide whether a reference-trajectory
-    # curve exists for the right ankle (it doesn't for ESR, since the ESR
-    # hinge has no DOF in the reference trajectory -- ref_ankle_right_angle_deg
-    # is NaN in that case).
+    # Derive the subtype from the run path (plots/<SUBTYPE>/...) so that it cannot be
+    # mixed up with the CLI default
+    if args.path is not None:
+        parts = os.path.abspath(args.path).split(os.sep)
+        if "plots" in parts:
+            i = len(parts) - 1 - parts[::-1].index("plots")
+            detected = parts[i + 1]
+            if detected in ("ESR", "SACH") and detected != args.subtype:
+                print(f"NOTE: --subtype {args.subtype} overridden by the path -> {detected}")
+                args.subtype = detected
+
     is_esr = (args.subtype == "ESR")
     print(is_esr)
 
@@ -213,14 +51,13 @@ def main():
             args.model_type if args.subtype == "ESR" else None,
             timestamp)
         raw_data_path = os.path.join(plot_dir, "raw_joint_data.csv")
-        # Modelltyp aus dem Pfad lesen (plots/ESR/<model_type>/<datum>/<zeit>), nicht aus dem CLI-Default
+    # read model type from path (plots/ESR/<model_type>/<datum>/<zeit>)
     path_model_type = os.path.basename(os.path.dirname(os.path.dirname(plot_dir)))
     model_type = path_model_type if path_model_type in ("linear", "nonlinear") else args.model_type
 
     # Load raw_data path
     print(f"Loading: {raw_data_path}")
     df = pd.read_csv(raw_data_path)
-
 
     TRANSIENT_TRIM_STEPS = 150 
     if len(df) > TRANSIENT_TRIM_STEPS:
@@ -232,7 +69,6 @@ def main():
         df["ankle_right_angle_deg"] = df["ankle_right_angle_deg_lit_convention"]
         df["ankle_right_moment"] = df["esr_hinge_moment"]
         df["ankle_right_power"]  = -df["esr_hinge_power"]
-
 
     x_norm = np.linspace(0, 100, N_POINTS)
 
@@ -319,6 +155,7 @@ def main():
     # Joint stats (mean/std curves)
     ref_ankle_angle_left_mean, ref_ankle_angle_left_std, ref_ankle_angle_right_mean, ref_ankle_angle_right_std = joint_stats(
         df, cycle_left, cycle_right, "ref_ankle_left_angle_deg", "ref_ankle_right_angle_deg")
+    esr_pylon_mean = esr_pylon_std = None
 
     if is_esr:
         _, _, esr_moment_mean, esr_moment_std = joint_stats(
@@ -331,6 +168,10 @@ def main():
             df, cycle_left, cycle_right, None, "esr_tau_applied")
         _, _, esr_angle_raw_mean, esr_angle_raw_std = joint_stats(
         df, cycle_left, cycle_right, None, "ankle_right_angle_deg_raw")
+        # total moment through the pylon into the socket (column is NaN if the sensor was missing in the model)
+        if "esr_pylon_moment" in df.columns and df["esr_pylon_moment"].notna().any():
+            _, _, esr_pylon_mean, esr_pylon_std = joint_stats(
+                df, cycle_left, cycle_right, None, "esr_pylon_moment")
 
     ankle_angle_left_mean, ankle_angle_left_std, ankle_angle_right_mean, ankle_angle_right_std = joint_stats(
         df, cycle_left, cycle_right, "ankle_left_angle_deg", "ankle_right_angle_deg")
@@ -357,14 +198,6 @@ def main():
     hip_power_left_mean, hip_power_left_std, hip_power_right_mean, hip_power_right_std = joint_stats(
         df, cycle_left, cycle_right, "hip_left_power", "hip_right_power", mass_norm=True)
 
-    # NOTE: suffixed "_bw" (body-weight-normalized) and kept separate from
-    # the raw-Newton grf_left_mean/grf_right_mean computed further below via
-    # compute_mean_std() for the plots -- both used the same variable name
-    # in the previous version of this script, which meant the plotting
-    # section silently overwrote the mass-normalized values used here for
-    # the literature comparison. Renaming removes that fragile ordering
-    # dependency entirely instead of relying on the comparison loop running
-    # before the plotting section.
     grf_left_mean_bw, grf_left_std_bw, grf_right_mean_bw, grf_right_std_bw = joint_stats(
         df, cycle_left, cycle_right, "grf_left", "grf_right", mass_norm=True)
 
@@ -436,8 +269,8 @@ def main():
 
     grf_to_bw = 100.0 / (BODY_MASS_KG * 9.81)
     grf_stance_x = np.linspace(0, 100, num=101)
-    grf_left_stance_curves = extract_stance_normalized_cycles(df["grf_left"].values)
-    grf_right_stance_curves = extract_stance_normalized_cycles(df["grf_right"].values)
+    grf_left_stance_curves = extract_stance_normalized_cycles(df["grf_left"].values, df["grf_left"].values)
+    grf_right_stance_curves = extract_stance_normalized_cycles(df["grf_right"].values, df["grf_right"].values)
 
     for label, stance_curves, lit_key in [
         ("GRF L", grf_left_stance_curves, "sound_grf"),
@@ -484,15 +317,13 @@ def main():
         subset_l = comparison_df[left_mask & (comparison_df["Unit"] == unit)]
         summary_row[f"mean_rmse_{unit}_left"] = subset_l["RMSE_vs_literature"].mean(skipna=True)
 
-    # Zentraler, fester Ort für alle Runs (ESR wie SACH) -- explizit statt
-    # über rsplit/".." hergeleitet, damit der Pfad robust bleibt.
+    # Central fixed place for all runs (ESR and SACH) 
     central_summary_path = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                          "run_comparison_summary.csv")
 
     if os.path.exists(central_summary_path):
         summary_df = pd.read_csv(central_summary_path)
-        # denselben Run nicht doppelt eintragen, falls eval_analysis.py
-        # mehrfach auf denselben Checkpoint läuft
+        # Do not enter the same run twice if it runs multiple times on the same checkpoint
         summary_df = summary_df[~((summary_df["run_timestamp"] == summary_row["run_timestamp"]) &
                                     (summary_df["run_date"] == summary_row["run_date"]))]
         summary_df = pd.concat([summary_df, pd.DataFrame([summary_row])], ignore_index=True)
@@ -574,27 +405,6 @@ def main():
 
         fig, axes = plt.subplots(1, 2, figsize=(14, 5))
         fig.suptitle("Vertical GRF — Simulation", fontsize=16)
-
-        # NOTE: literature GRF curves (gait_grf/lit_grf, esr_gait_grf/esr_lit_grf)
-        # only cover the stance phase, not the full 0-100% gait cycle -- they
-        # are plotted here exactly as digitized (no interpolation), so the
-        # curve simply ends where the literature data ends. This is expected,
-        # not a bug -- GRF is ~0 through swing anyway, and some papers omit
-        # that portion entirely rather than plotting a flat zero line.
-        axes[0].plot(x_norm, grf_left_mean / 9.81, label="Simulation mean", linewidth=2)
-        axes[0].fill_between(x_norm, (grf_left_mean - grf_left_std) / 9.81, (grf_left_mean + grf_left_std) / 9.81, alpha=0.2)
-        axes[0].set_title("GRF Left")
-        axes[0].grid(True)
-        axes[0].legend()
-
-        axes[1].plot(x_norm, grf_right_mean / 9.81, label="Simulation mean", linewidth=2)
-        axes[1].fill_between(x_norm, (grf_right_mean - grf_right_std) / 9.81, (grf_right_mean + grf_right_std) / 9.81, alpha=0.2)
-        axes[1].set_title("GRF Right")
-        axes[1].grid(True)
-        axes[1].legend()
-
-        plt.tight_layout()
-        plt.savefig(os.path.join(plot_dir, "grf_comparison.png"), dpi=150)
 
         fig, axes = plt.subplots(1, 2, figsize=(14, 5))
         fig.suptitle("Vertical GRF — Left vs Right (Mean ± SD)", fontsize=16)
@@ -683,6 +493,19 @@ def main():
     print(f"Saved ankle comparison plot to: {ankle_plot_path}")
     plt.close(fig)
 
+    if is_esr and esr_pylon_mean is not None:
+        fig, ax = plt.subplots(figsize=(7, 4))
+        ax.plot(x_norm, ankle_moment_right_mean, label="ankle_right_moment (ESR hinge)")
+        ax.plot(x_norm, -esr_pylon_mean / BODY_MASS_KG, label="esr_pylon_moment")
+        ax.plot(esr_gait_ankle_moment, esr_lit_ankle_moment, color="black", linestyle="--", label="Literature")
+        ax.set_xlabel("Gait cycle [%]")
+        ax.set_ylabel("Moment [Nm/kg]")
+        ax.grid(True)
+        ax.legend(fontsize=8)
+        plt.tight_layout()
+        plt.savefig(os.path.join(plot_dir, "esr_pylon_moment_comparison.png"), dpi=150)
+        plt.close(fig)
+
     # Knee angle/moment/power vs literature
     fig, axes = plt.subplots(3, 2, figsize=(14, 12))
     plot_into_axis(axes[0, 0], x_norm, knee_angle_left_mean, knee_angle_left_std, gait_knee_angle, lit_knee_angle, title="Knee angle left", unit="deg")
@@ -726,8 +549,8 @@ def main():
     plt.close(fig)
 
     # Export Data for Plotting in Latex
-        # ============================================================
-    # Kurvendaten fuer LaTeX/pgfplots (eine CSV pro Subplot)
+    # ============================================================
+    # Curve data for LaTeX/pgfplots (one CSV for each subplot)
     sim_stats = {
         "ankle_angle":  (ankle_angle_left_mean,  ankle_angle_left_std,  ankle_angle_right_mean,  ankle_angle_right_std),
         "ankle_moment": (ankle_moment_left_mean, ankle_moment_left_std, ankle_moment_right_mean, ankle_moment_right_std),
@@ -757,7 +580,14 @@ def main():
             save_curve_csv(plot_dir, name, x_norm, mean, std,
                            lit=literature_curves[f"{lit_prefix}_{quantity}"], extra=extra)
 
-    # GRF (x-Achse in % Standphase), in % Koerpergewicht
+    # ESR pylon moment (gait-cycle normalised, Nm/kg), same file format as the other signals
+    if is_esr and esr_pylon_mean is not None:
+        save_curve_csv(plot_dir, "esr_pylon_moment_right", x_norm,
+                       -esr_pylon_mean / BODY_MASS_KG,
+                       -esr_pylon_std / BODY_MASS_KG,
+                       lit=literature_curves["esr_ankle_moment"])
+        
+    # GRF (x-axis in % stance phase), in % body mass
     grf_to_bw = 100.0 / (BODY_MASS_KG * 9.81)
     for side, curves, lit in (("left", grf_left_stance_curves, (gait_grf, lit_grf)),
                               ("right", grf_right_stance_curves, (esr_gait_grf, esr_lit_grf))):
@@ -765,7 +595,7 @@ def main():
             save_curve_csv(plot_dir, f"grf_{side}", grf_stance_x, curves.mean(axis=0) * grf_to_bw,
                            curves.std(axis=0) * grf_to_bw, lit=lit, xname="stance_pct")
 
-    # ROM-Balkendiagramm
+    # ROM-histogram
     pd.DataFrame({"label": rom_labels, "literature": literature_rom,
                   "simulation": simulation_rom, "simulation_std": simulation_rom_std}
                  ).to_csv(os.path.join(plot_dir, "plot_data", "rom_comparison.csv"), index=False)
@@ -790,7 +620,6 @@ def main():
         plt.savefig(sym_plot_path)
         print(f"Saved symmetry comparison plot to: {sym_plot_path}")
         plt.close(fig)
-
 
 if __name__ == "__main__":
     main()

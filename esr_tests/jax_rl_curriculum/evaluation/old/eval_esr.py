@@ -12,6 +12,8 @@ Joint powers are calculated afterwards from the corresponding joint moment and a
 
 For ESR, the right "ankle" is represented by the ESR hinge joint (esr_hinge_r) instead of a real ankle_angle_r joint (which does not exist in the ESR model). To keep the exported CSV columns identical between ESR and SACH runs, the ORIGINAL ankle_right_moment (right_foot_mimic-based) is still exported unchanged for backward compatibility; the corrected version is exported under separate column names (see CSV export section).
 
+For ESR, all pylon-socket joints (translation x/y/z and the three rotations, i.e. the slack / pistoning DOFs) are additionally logged (qpos) and exported to the CSV as socket_* columns, so that pistoning and alignment can be analysed with plot_contact_pistoning.py.
+
 The observed ESR range of motion (ROM) is calculated and compared with the reference ROM reported by Lecomte et al.
 
 The script uses the MJX evaluation path and must therefore be run without the --use_mujoco option.
@@ -27,13 +29,13 @@ import re
 import datetime
 
 # Uncomment the following lines to force JAX to use the CPU instead of GPU.
-# os.environ["CUDA_VISIBLE_DEVICES"] = ""
-# os.environ["JAX_PLATFORMS"] = "cpu"
+os.environ["CUDA_VISIBLE_DEVICES"] = ""
+os.environ["JAX_PLATFORMS"] = "cpu"
 
 import jax
 
 # Uncomment the following line to force JAX to use the CPU instead of GPU.
-# jax.config.update("jax_platform_name", "cpu")
+jax.config.update("jax_platform_name", "cpu")
 
 import argparse
 
@@ -111,7 +113,7 @@ domain_randomization_params = {
     "randomize_prosthesis_joint_stiffness": False,
     "prosthesis_joint_stiffness_range": {},
     "randomize_prosthesis_body_position": True,
-    # statt der Nullbereiche in domain_randomization_params:
+    # fixed alignment offsets from the command line instead of zero ranges:
     "prosthesis_body_position_range": {
         "pylon_socket": {"x": [args.socket_pos[0]] * 2, "z": [args.socket_pos[1]] * 2},
         "talus": {"x": [0.0, 0.0], "z": [0.0, 0.0]},
@@ -357,8 +359,8 @@ for i in range(mj_model.nsensor):
           f"adr={int(mj_model.sensor_adr[i])}, dim={int(mj_model.sensor_dim[i])}")
 
 # TODO: TEST
-# Contact-Box-Vergleich: intakte linke Seite vs. ESR rechts (nur Geometrie)
-m = mj_model                      # im Sanity-Skript stattdessen: m = env._model
+# Contact box comparison: intact left side vs. ESR right side (geometry only)
+m = mj_model                      # in the sanity script use instead: m = env._model
 
 def _id(model, obj, name):
     i = mujoco.mj_name2id(model, obj, name)
@@ -380,7 +382,7 @@ d0 = mujoco.MjData(m)
 mujoco.mj_resetData(m, d0)
 mujoco.mj_forward(m, d0)
 
-if is_esr:                        # im Sanity-Skript weglassen
+if is_esr:                        # omit in the sanity script
     for geom, body in [("foot_box_l", "talus_l"), ("toes_box_l", "talus_l"),
                        ("esr_heel_contact_r", "talus_r"), ("esr_toe_contact_r", "talus_r")]:
         ext = box_extent(m, d0, geom)
@@ -393,8 +395,8 @@ if is_esr:                        # im Sanity-Skript weglassen
 
     for g in ["esr_heel_contact_r", "esr_toe_contact_r"]:
         gid = _id(m, mujoco.mjtObj.mjOBJ_GEOM, g)
-        print(g, "halbe Kanten [mm]:", np.round(m.geom_size[gid] * 1000, 1))
-        print(np.round(d0.geom_xmat[gid].reshape(3, 3), 2))   # Spalten = lokale Achsen in Weltkoordinaten
+        print(g, "half edge lengths [mm]:", np.round(m.geom_size[gid] * 1000, 1))
+        print(np.round(d0.geom_xmat[gid].reshape(3, 3), 2))   # columns = local axes in world coordinates
     for b in ["talus_r", "esr_forefoot_r"]:
         print(b, "y [mm]:", round(d0.xpos[_id(m, mujoco.mjtObj.mjOBJ_BODY, b)][1] * 1000, 1))
 # TODO: TEST END
@@ -489,12 +491,11 @@ if is_esr:
     jid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, "ankle_angle_r")
     hinge_axis = np.asarray(mj_model.jnt_axis[jid])
 
-    # esr_hinge_torque_adr = get_sensor_adr(mj_model, get_sensor_id(mj_model, "esr_hinge_torque_r"))
+# Socket flexion DOF (offset; used for corrected ankle angle)
+socket_flexion_qpos_adr = get_joint_qpos_address(mj_model, "socket_flexion_r")
+socket_flexion_qvel_adr = get_joint_qvel_address(mj_model, "socket_flexion_r")
 
-    # Socket flexion DOF (offset; used for corrected ankle angle)
-    socket_flexion_qpos_adr = get_joint_qpos_address(mj_model, "socket_flexion_r")
-    socket_flexion_qvel_adr = get_joint_qvel_address(mj_model, "socket_flexion_r")
-
+if is_esr:
     # Total pylon-to-socket moment (different from hinge torque)
     pylon_torque_adr = try_get_sensor_adr(mj_model, "pylon_mimic_r_torque_sensor")
     if pylon_torque_adr is None:
@@ -509,6 +510,24 @@ if is_esr:
               "ankle_right moment, with a warning at export time. Add the new "
               "site+sensor to MjxSkeletonMuscleProsthesis and re-train/re-export "
               "the model to get the physically correct ankle moment location.")
+
+# All pylon-socket joints (slack / pistoning DOFs): translation x/y/z and the three rotations.
+# Joint names are tried with and without the "_r" suffix; joints that do not exist are skipped
+# with a note. The dict keys are the joint names as found in the model and become CSV columns.
+SOCKET_JOINT_BASE_NAMES = ["socket_tx", "socket_ty", "socket_tz",
+                           "socket_flexion", "socket_adduction", "socket_rotation"]
+socket_qpos_adr = {}
+for base_name in SOCKET_JOINT_BASE_NAMES:
+    for candidate in (f"{base_name}_r", base_name):
+        try:
+            socket_qpos_adr[candidate] = get_joint_qpos_address(mj_model, candidate)
+            break
+        except RuntimeError:
+            continue
+    else:
+        print(f"NOTE: no joint found for '{base_name}' (tried '{base_name}_r' and '{base_name}') "
+                f"-- it will not be logged.")
+print(f"\nSocket joints logged for the pistoning analysis: {list(socket_qpos_adr)}")
 
 # -------------------------------------------------------------------------
 # Ground reaction force bodies (heel + forefoot per side; summed for total GRF)
@@ -596,8 +615,13 @@ right_foot_mimic_moment_log = []
 esr_hinge_log = {"angle": [], "vel": [], "moment": []} if is_esr else None
 socket_flexion_log = [] if is_esr else None
 socket_flexion_qvel_log = [] if is_esr else None          
-pylon_moment_log = [] if is_esr else None
+pylon_moment_x_log = [] if is_esr else None
+pylon_moment_y_log = [] if is_esr else None
+pylon_moment_z_log = [] if is_esr else None
 prosthetic_ankle_moment_log = [] if is_esr else None       
+
+# qpos of every socket joint (translation [m] / rotation [rad]), one list per joint
+socket_logs = {name: [] for name in socket_qpos_adr} 
 
 grf_left_log = []
 grf_right_log = []
@@ -605,7 +629,21 @@ pelvis_pos_log = []
 foot_left_pos_log = []
 foot_right_pos_log = []
 
+esr_forces_log = {
+    "constraint": [],
+    "passive": [],
+    "actuator": [],
+    "applied": []
+} if is_esr else None
 
+if is_esr:
+    talus_id    = get_body_id(mj_model, "talus_r")
+    forefoot_id = get_body_id(mj_model, "esr_forefoot_r")
+    heel_gid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, "esr_heel_contact_r")
+    toe_gid  = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_GEOM, "esr_toe_contact_r")
+    hid = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, "ankle_angle_r")
+    hinge_lo, hinge_hi = mj_model.jnt_range[hid]
+    fz_rear_log, fz_fore_log, ncon_heel_log, ncon_toe_log = [], [], [], []
 # =============================================================================
 # Evaluation loop
 print("\n" + "=" * 60)
@@ -661,15 +699,49 @@ for i in range(args.n_steps):
         socket_flexion_qvel_log.append(float(qvel[socket_flexion_qvel_adr]))   
 
         if pylon_torque_adr is not None:
-            pylon_moment_log.append(float(sensordata[pylon_torque_adr + 2]))
+            pylon_moment_x_log.append(float(sensordata[pylon_torque_adr + 0]))
+            pylon_moment_y_log.append(float(sensordata[pylon_torque_adr + 1]))
+            pylon_moment_z_log.append(float(sensordata[pylon_torque_adr + 2]))
         else:
-            pylon_moment_log.append(np.nan)
+            pylon_moment_x_log.append(np.nan)
+            pylon_moment_y_log.append(np.nan)
+            pylon_moment_z_log.append(np.nan)
 
         # corrected ankle moment sensor, if present in the model
         if prosthetic_ankle_torque_adr is not None:
             prosthetic_ankle_moment_log.append(float(sensordata[prosthetic_ankle_torque_adr + 2]))
         else:
             prosthetic_ankle_moment_log.append(np.nan)
+
+    if is_esr:
+        # DOF-Adresse für den ESR-Hinge (wurde im Skript schon als qvel_adr ermittelt)
+        dof_adr = esr_hinge_qvel_adr
+        
+        # Aus dem MJX-Daten-Tensor (env_state.data ist i.d.R. batched, daher Index [0])
+        qfrc_c = float(env_state.data.qfrc_constraint[0, dof_adr])
+        qfrc_p = float(env_state.data.qfrc_passive[0, dof_adr])
+        qfrc_a = float(env_state.data.qfrc_actuator[0, dof_adr])
+        
+        esr_forces_log["constraint"].append(qfrc_c)
+        esr_forces_log["passive"].append(qfrc_p)
+        esr_forces_log["actuator"].append(qfrc_a)
+
+    if is_esr:
+        esr_forces_log["applied"].append(float(env_state.data.qfrc_applied[0, dof_adr]))
+
+        d = env_state.data
+        fz_rear_log.append(float(d.cfrc_ext[0, talus_id, 5]))
+        fz_fore_log.append(float(d.cfrc_ext[0, forefoot_id, 5]))
+
+        cg   = np.asarray(d.contact.geom[0])   # (ncon, 2)
+        cdst = np.asarray(d.contact.dist[0])
+        act  = cdst < 0
+        ncon_heel_log.append(int(np.sum(act & ((cg[:, 0] == heel_gid) | (cg[:, 1] == heel_gid)))))
+        ncon_toe_log.append(int(np.sum(act & ((cg[:, 0] == toe_gid)  | (cg[:, 1] == toe_gid)))))
+
+    # all socket joints (slack / pistoning DOFs)
+    for name, adr in socket_qpos_adr.items():
+        socket_logs[name].append(float(qpos[adr]))
 
     # Ground reaction force
     grf_left = collect_grf_vertical(env_state.data, grf_body_ids["left"])
@@ -734,8 +806,8 @@ if is_esr:
 
     angle_deg["ankle_right"] = esr_angle_deg
     velocity["ankle_right"]  = esr_velocity
-    moment["ankle_right"]    = right_foot_mimic_moment # consistent sensor source across subtypes
-    power["ankle_right"] = moment["ankle_right"] * velocity["ankle_right"]
+    moment["ankle_right"]    = esr_hinge_moment # consistent sensor source across subtypes
+    power["ankle_right"] = -moment["ankle_right"] * velocity["ankle_right"]
     # No ESR degrees of freedom exist in the reference trajectory
     # ref_angle_deg["ankle_right"] = np.full_like(steps, np.nan, dtype=float)
 
@@ -745,8 +817,10 @@ if is_esr:
 
     # Total moment transmitted through the pylon into the socket/residual limb. 
     # Power here is only an APPROXIMATION: it pairs the pylon moment with the hinge's angular velocity, since the hinge is the only rotational DOF available between talus_r and esr_forefoot_r in this model.
-    esr_pylon_moment = np.asarray(pylon_moment_log)
-    esr_pylon_power = esr_pylon_moment * esr_velocity
+    esr_pylon_moment_x = np.asarray(pylon_moment_x_log)
+    esr_pylon_moment_y = np.asarray(pylon_moment_y_log)
+    esr_pylon_moment_z = np.asarray(pylon_moment_z_log)
+    esr_pylon_power = esr_pylon_moment_z * esr_velocity
 
     # =========================================================================
     # applied-torque reconstruction (tau_ESR, tau_mujoco_spring, tau_applied)
@@ -786,7 +860,9 @@ else:
     esr_hinge_power  = np.full_like(steps, np.nan, dtype=float)
     ankle_right_segment_angle_deg = np.full_like(steps, np.nan, dtype=float)
     # Pylon measurements for ESR
-    esr_pylon_moment = np.full_like(steps, np.nan, dtype=float)
+    esr_pylon_moment_x = np.full_like(steps, np.nan, dtype=float)
+    esr_pylon_moment_y = np.full_like(steps, np.nan, dtype=float)
+    esr_pylon_moment_z = np.full_like(steps, np.nan, dtype=float)
     esr_pylon_power  = np.full_like(steps, np.nan, dtype=float)
     # tau applied
     esr_tau_ESR           = np.full_like(steps, np.nan, dtype=float)
@@ -804,11 +880,11 @@ if is_esr:
     low = np.asarray(lowest_corner_log)
     stance_r = grf_right > 50.0
     stance_l = grf_left > 50.0
-    for k, name in enumerate(["Ferse_r", "Zehe_r", "Ferse_l", "Zehe_l"]):
+    for k, name in enumerate(["heel_r", "toe_r", "heel_l", "toe_l"]):
         z_r = low[stance_r, k] * 1000
-        print(f"{name}: tiefste Ecke in Standphase [mm]: min {z_r.min():.1f}, 5%-Perzentil {np.percentile(z_r, 5):.1f}")
+        print(f"{name}: lowest corner during right stance [mm]: min {z_r.min():.1f}, 5th percentile {np.percentile(z_r, 5):.1f}")
         z_l = low[stance_l, k] * 1000
-        print(f"{name}: tiefste Ecke in Standphase [mm]: min {z_l.min():.1f}, 5%-Perzentil {np.percentile(z_l, 5):.1f}")
+        print(f"{name}: lowest corner during left stance [mm]: min {z_l.min():.1f}, 5th percentile {np.percentile(z_l, 5):.1f}")
 
 
 pelvis_pos     = np.asarray(pelvis_pos_log)
@@ -816,7 +892,8 @@ foot_left_pos  = np.asarray(foot_left_pos_log)
 foot_right_pos = np.asarray(foot_right_pos_log)
 print("Pelvis position range per axis (x,y,z):", pelvis_pos.max(axis=0) - pelvis_pos.min(axis=0))
 
-
+# Nach der Schleife in NumPy umwandeln
+constraint_force = np.asarray(esr_forces_log["constraint"])
 # =============================================================================
 # ESR ROM analysis
 esr_rom = None
@@ -901,6 +978,95 @@ def plot_function(steps_, curves, title, ylabel, filename, prosthesis_subtype_,
     print(f"Saved {full_path}")
     #plt.show()
 
+if is_esr:
+    from scipy.signal import medfilt
+
+    def find_spikes(x, k=5, thr=15.0):
+        return np.where(np.abs(x - medfilt(x, k)) > thr)[0]
+
+    sp = find_spikes(moment["ankle_right"])
+    n_con = np.asarray(ncon_heel_log) + np.asarray(ncon_toe_log)
+    con_change = np.r_[False, np.diff(n_con) != 0]
+    con_change = con_change | np.roll(con_change, 1) | np.roll(con_change, -1)
+
+    # strengere Variante: Kontakt pro Box an/aus (statt Punktanzahl)
+    heel_on = np.asarray(ncon_heel_log) > 0
+    toe_on  = np.asarray(ncon_toe_log) > 0
+    toggles = np.r_[False, heel_on[1:] != heel_on[:-1]] | np.r_[False, toe_on[1:] != toe_on[:-1]]
+    toggles_near = np.convolve(toggles, np.ones(3), "same") > 0
+
+    th = np.asarray(esr_hinge_log["angle"]); tol = np.deg2rad(0.5)
+    near_hinge_lim = (np.abs(th - hinge_lo) < tol) | (np.abs(th - hinge_hi) < tol)
+
+    # Socket-Limits pro Gelenk, nur Gelenke mit echtem Limit
+    near_socket_lim = np.zeros_like(near_hinge_lim)
+    for name, vals in socket_logs.items():
+        j = mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_JOINT, name)
+        lo, hi = mj_model.jnt_range[j]
+        v = np.asarray(vals)
+        limited = bool(mj_model.jnt_limited[j]) and hi > lo
+        if limited:
+            tol_j = 0.01 * (hi - lo)
+            at_lim = (v - lo < tol_j) | (hi - v < tol_j)
+            near_socket_lim |= at_lim
+        else:
+            at_lim = np.zeros_like(near_hinge_lim)
+        print(f"{name:20s} limited={limited}  range=[{lo:.4f},{hi:.4f}]  "
+              f"am Limit: {at_lim.mean()*100:5.1f} %  min={v.min():.4f} max={v.max():.4f}")
+
+    # esr_tau_ESR ist hier tau_total (ESR-Gesetz + MuJoCo-Dämpfung), siehe Entpacken oben
+    resid = esr_hinge_moment - esr_tau_ESR
+
+    print(f"Spikes: {len(sp)} von {len(steps)} Samples")
+    for label, mask in [("Kontaktwechsel", con_change), ("Kontakt an/aus", toggles_near),
+                        ("Hinge-Limit", near_hinge_lim), ("Socket-Limit", near_socket_lim)]:
+        print(f"{label:15s}: {mask[sp].mean()*100:5.1f} % der Spikes  (Baseline {mask.mean()*100:5.1f} %)")
+    print(f"|Residuum| an Spikes: {np.abs(resid[sp]).mean():.1f} Nm, sonst {np.abs(np.delete(resid, sp)).mean():.1f} Nm")
+
+    # ---- Diagnoseplot: gesamter Lauf ----
+    fig, ax = plt.subplots(5, 1, figsize=(14, 14), sharex=True)
+    ax[0].plot(steps, esr_hinge_moment, lw=.8, label="Sensor (Hinge)")
+    ax[0].plot(steps, esr_tau_ESR, lw=.8, label="Formel (tau_ESR + Dämpfung)")
+    ax[0].set_ylabel("Moment [Nm]"); ax[0].legend(loc="upper right")
+    ax[1].plot(steps, np.rad2deg(th), lw=.8)
+    ax[1].axhline(np.rad2deg(hinge_lo), ls=":", c="k"); ax[1].axhline(np.rad2deg(hinge_hi), ls=":", c="k")
+    ax[1].set_ylabel("θ [deg]")
+    ax[2].plot(steps, fz_rear_log, lw=.8, label="Fz talus_r (Ferse)")
+    ax[2].plot(steps, fz_fore_log, lw=.8, label="Fz esr_forefoot_r")
+    ax[2].set_ylabel("Fz [N]"); ax[2].legend(loc="upper right")
+    ax[3].plot(steps, ncon_heel_log, lw=.8, drawstyle="steps-mid", label="aktive Kontakte Ferse")
+    ax[3].plot(steps, ncon_toe_log, lw=.8, drawstyle="steps-mid", label="aktive Kontakte Zehen")
+    ax[3].set_ylabel("Kontakte"); ax[3].legend(loc="upper right")
+    ax[4].plot(steps, esr_forces_log["applied"], lw=.8, label="qfrc_applied")
+    ax[4].plot(steps, constraint_force, lw=.8, label="qfrc_constraint")
+    ax[4].set_ylabel("Hinge-Kraft [Nm]"); ax[4].legend(loc="upper right")
+    ax[4].set_xlabel("Evaluation step")
+    for a in ax:
+        a.grid(True)
+        for s in sp:
+            a.axvline(s, color="r", alpha=0.15, lw=0.8)
+    plt.tight_layout()
+    full_path = os.path.join(get_plot_dir(prosthesis_subtype, esr_model_type, run_timestamp), "spike_diagnostics.png")
+    plt.savefig(full_path, dpi=150); plt.close(fig)
+    print(f"Saved {full_path}")
+
+    # ---- Zoom auf den größten Spike (±15 Steps) ----
+    if len(sp) > 0:
+        s0 = sp[np.argmax(np.abs(resid[sp]))]
+        w = slice(max(0, s0 - 15), min(len(steps), s0 + 16))
+        fig, ax = plt.subplots(4, 1, figsize=(10, 9), sharex=True)
+        ax[0].plot(steps[w], esr_hinge_moment[w], "o-", ms=3, label="Sensor")
+        ax[0].plot(steps[w], esr_tau_ESR[w], "o-", ms=3, label="Formel"); ax[0].legend(); ax[0].set_ylabel("Moment [Nm]")
+        ax[1].plot(steps[w], np.asarray(fz_rear_log)[w], "o-", ms=3, label="Fz Ferse")
+        ax[1].plot(steps[w], np.asarray(fz_fore_log)[w], "o-", ms=3, label="Fz Vorfuß"); ax[1].legend(); ax[1].set_ylabel("Fz [N]")
+        ax[2].step(steps[w], np.asarray(ncon_heel_log)[w], where="mid", label="Kontakte Ferse")
+        ax[2].step(steps[w], np.asarray(ncon_toe_log)[w], where="mid", label="Kontakte Zehen"); ax[2].legend(); ax[2].set_ylabel("Kontakte")
+        ax[3].plot(steps[w], np.rad2deg(th)[w], "o-", ms=3); ax[3].set_ylabel("θ [deg]"); ax[3].set_xlabel("Evaluation step")
+        for a in ax: a.grid(True)
+        plt.tight_layout()
+        full_path = os.path.join(get_plot_dir(prosthesis_subtype, esr_model_type, run_timestamp), "spike_zoom.png")
+        plt.savefig(full_path, dpi=150); plt.close(fig)
+        print(f"Saved {full_path}")
 
 # ESR hinge angle plot (ESR only)
 if is_esr:
@@ -1006,16 +1172,20 @@ plot_function(
 # CSV export -- identical column set for both ESR and SACH runs
 def export_raw_data_to_csv(angle_deg_, moment_, power_, ref_angle_deg_,
                             esr_hinge_moment_, esr_hinge_power_,
-                            ankle_right_segment_angle_deg_, esr_pylon_moment_, esr_pylon_power_,
+                            ankle_right_segment_angle_deg_, 
+                            esr_pylon_moment_x_, esr_pylon_moment_y_, esr_pylon_moment_z_, 
+                            esr_pylon_power_,
                             esr_tau_ESR_, esr_tau_mujoco_spring_, esr_tau_applied_,
                             ankle_right_angle_deg_lit_,
                             ankle_right_moment_corrected_, ankle_right_power_corrected_,
                             grf_left_, grf_right_, pelvis_pos_, foot_left_pos_, foot_right_pos_,
                             steps_, sim_time_,
                             prosthesis_subtype_, esr_model_type_, run_timestamp_,
+                            socket_data,
                             filename="raw_joint_data.csv"):
     """
     Save all raw data to a CSV file. Columns are generated generically from the joint dicts, so the same column names appear for ESR and SACH runs (ankle_right_* included in both cases).
+    socket_data: optional dict {joint_name: qpos array} with the pylon-socket joints (ESR only); each entry is written as its own column (translation in m, rotation in rad).
     """
     data = {"step": steps_, "sim_time": sim_time_}
 
@@ -1031,7 +1201,9 @@ def export_raw_data_to_csv(angle_deg_, moment_, power_, ref_angle_deg_,
     # Segment-based (shank/pylon-to-forefoot) ankle angle: hinge + static socket alignment offset.
     data["ankle_right_segment_angle_deg"] = ankle_right_segment_angle_deg_
     # Total moment transmitted through the pylon into the socket/residual limb, plus an approximate power
-    data["esr_pylon_moment"] = esr_pylon_moment_
+    data["esr_pylon_moment_x"] = esr_pylon_moment_x_
+    data["esr_pylon_moment_y"] = esr_pylon_moment_y_
+    data["esr_pylon_moment_z"] = esr_pylon_moment_z_
     data["esr_pylon_power"] = esr_pylon_power_
 
     # applied-torque reconstruction
@@ -1054,6 +1226,11 @@ def export_raw_data_to_csv(angle_deg_, moment_, power_, ref_angle_deg_,
     data["foot_right_x"], data["foot_right_y"], data["foot_right_z"] = (
         foot_right_pos_[:, 0], foot_right_pos_[:, 1], foot_right_pos_[:, 2])
 
+    # pylon-socket joints (slack / pistoning), e.g. socket_ty_r in m, socket_flexion_r in rad
+    if socket_data:
+        for name, values in socket_data.items():
+            data[name] = np.asarray(values)
+
     df = pd.DataFrame(data)
     plot_dir = get_plot_dir(prosthesis_subtype_, esr_model_type_, run_timestamp_)
     full_path = os.path.join(plot_dir, filename)
@@ -1064,16 +1241,92 @@ def export_raw_data_to_csv(angle_deg_, moment_, power_, ref_angle_deg_,
 export_raw_data_to_csv(
     angle_deg, moment, power, ref_angle_deg,
     esr_hinge_moment, esr_hinge_power,
-    ankle_right_segment_angle_deg, esr_pylon_moment, esr_pylon_power,
+    ankle_right_segment_angle_deg, esr_pylon_moment_x, esr_pylon_moment_y, esr_pylon_moment_z, esr_pylon_power,
     esr_tau_ESR, esr_tau_mujoco_spring, esr_tau_applied,
     ankle_right_angle_deg_lit,
     ankle_right_moment_corrected, ankle_right_power_corrected,
     grf_left, grf_right, pelvis_pos, foot_left_pos, foot_right_pos,
     steps, sim_time,
     prosthesis_subtype, esr_model_type, run_timestamp,
+    socket_data=socket_logs,
     filename="raw_joint_data.csv")
 
+# Direkt nach der Konvertierung in NumPy (oder am Ende des Skripts):
+if is_esr:
+    constraint_force = np.asarray(esr_forces_log["constraint"])
+    passive_force = np.asarray(esr_forces_log["passive"])
+    actuator_force = np.asarray(esr_forces_log["actuator"])
 
+    print("\n" + "=" * 60)
+    print("ESR HINGE FORCE DECOMPOSITION (Peak Analysis)")
+    print(f"  Max absolute constraint force : {np.max(np.abs(constraint_force)):.3f} Nm")
+    print(f"  Max absolute passive force    : {np.max(np.abs(passive_force)):.3f} Nm")
+    print("=" * 60)
+
+    # Optional direkt als Plot ausgeben lassen
+    plot_function(
+        steps,
+        curves=[
+            (constraint_force, "qfrc_constraint (Solver / Limits)"),
+            (passive_force, "qfrc_passive (Spring + Damping)"),
+            (actuator_force, "qfrc_actuator")
+        ],
+        title="ESR Hinge Generalized Forces (Decomposition)",
+        ylabel="Force / Moment [Nm]",
+        filename="esr_force_decomposition.png",
+        prosthesis_subtype_=prosthesis_subtype,
+        esr_model_type_=esr_model_type,
+        run_timestamp_=run_timestamp,
+        hlines=[(0, "--", None)]
+    )
+
+# =============================================================================
+# Plot ESR Hinge Velocity & High-Frequency Noise (Theta_dot)
+# =============================================================================
+if is_esr:
+    # esr_velocity wurde oben bereits als np.asarray(esr_hinge_log["vel"]) definiert
+    
+    # Optional: Einfacher High-Pass-Filter (Differenz zum 5-Sample Moving Average),
+    # um das reine hochfrequente Zittern/Rauschen zu isolieren
+    from scipy.ndimage import uniform_filter1d
+    vel_smooth = uniform_filter1d(esr_velocity, size=5, mode="nearest")
+    vel_noise = esr_velocity - vel_smooth
+
+    # 1. Plot der rohen Winkelgeschwindigkeit (Winkelgeschwindigkeit am ESR Hinge)
+    plot_function(
+        steps,
+        curves=[
+            (esr_velocity, "hinge velocity (qvel / theta_dot)"),
+            (vel_smooth, "smoothed velocity (5-sample MA)")
+        ],
+        title="ESR Hinge Angular Velocity",
+        ylabel=r"$\dot{\theta}$ [rad/s]",
+        filename="esr_hinge_velocity.png",
+        prosthesis_subtype_=prosthesis_subtype,
+        esr_model_type_=esr_model_type,
+        run_timestamp_=run_timestamp,
+        hlines=[(0, "--", None)]
+    )
+
+    # 2. Plot des isolierten Rauschens / Zitterns (High-Pass / Jiggles)
+    plot_function(
+        steps,
+        curves=[
+            (vel_noise, "velocity high-pass noise (jiggles)"),
+            (-ESR_HINGE_BASE_DAMPING * vel_noise, f"resulting damping noise [Nm] (c={ESR_HINGE_BASE_DAMPING})")
+        ],
+        title="ESR Hinge Velocity Noise & Damping Impact",
+        ylabel="Noise [rad/s] / Torque Noise [Nm]",
+        filename="esr_velocity_noise.png",
+        prosthesis_subtype_=prosthesis_subtype,
+        esr_model_type_=esr_model_type,
+        run_timestamp_=run_timestamp,
+        hlines=[(0, "--", None)]
+    )
+
+    print(f"\nVelocity Noise Stats:")
+    print(f"  RMS of theta_dot noise: {np.sqrt(np.mean(vel_noise**2)):.4f} rad/s")
+    print(f"  RMS of resulting damping noise: {ESR_HINGE_BASE_DAMPING * np.sqrt(np.mean(vel_noise**2)):.4f} Nm")
 # =============================================================================
 # Body listing + prosthesis axis identification (diagnostic, kept from original)
 # for i in range(mj_model.nbody):

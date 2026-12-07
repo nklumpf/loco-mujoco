@@ -104,11 +104,11 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
             if self.ESR_model_type not in self.VALID_ESR_MODEL_TYPES:
                 raise ValueError(f"Invalid ESR_model_type. Must be one of {self.VALID_ESR_MODEL_TYPES}")
             
-            # Load ESR Parameter
+            # Load ESR Parameters for linear or nonlinear model type    
             if self.ESR_model_type == "linear":
                 self.linear_params = kwargs.pop("linear_params", {
-                    "k_heel": 57507.3, # 57505.3, #  # N/m (from Lecomte curve fit, Variflex XC heel loading)
-                    "k_keel": 24103.6 # 24103.6 #   # N/m (from Lecomte curve fit, Variflex XC keel loading)
+                    "k_heel": 57505.3, #  # N/m (from Lecomte curve fit, Variflex XC heel loading)
+                    "k_keel": 24103.6 #   # N/m (from Lecomte curve fit, Variflex XC keel loading)
                 })  
             else:
                 self.nonlinear_params = kwargs.pop("nonlinear_params", {
@@ -168,7 +168,7 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
         # socket joint stiffness
         self.default_socket_joint_stiffnesses = {
             "socket_tx": 43500,
-            "socket_ty": 43500,
+            "socket_ty": 43500, #150000, #100000,#300000, #43500,
             "socket_tz": 20000,
             "socket_flexion": 997,
             "socket_adduction": 623,
@@ -180,7 +180,7 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
         # socket damping
         self.default_socket_joint_dampings = {
             "socket_tx": 40,
-            "socket_ty": 4,
+            "socket_ty": 4, #180, #150, #150, #250, #4,
             "socket_tz": 40,
             "socket_flexion": 10,
             "socket_adduction": 6,
@@ -214,7 +214,9 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
             self.multi_contact_geom_type = kwargs.pop("multi_contact_geom_type") # Only 2boxes implemented for now
             kwargs["keep_feet_joints"] = True
         self.contact_geom_solref = kwargs.pop("contact_geom_solref", [-900, -300]) #[0.02, 1.0])
-        self.contact_geom_solref_prosthesis = kwargs.pop("contact_geom_solref_prosthesis", [-4000, -400])#[0.02, 1.0])
+        self.contact_geom_solref_prosthesis = kwargs.pop("contact_geom_solref_prosthesis", [-4000, -400])# [0.02, 1.0])
+        self.contact_geom_solimp_prosthesis = kwargs.pop(
+            "contact_geom_solimp_prosthesis", [0.9, 0.95, 0.01, 0.5, 2])
 
         self.actuators_removed = []
         self.amputated_body_names = []
@@ -255,25 +257,6 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                                     objtype=mujoco.mjtObj.mjOBJ_JOINT, objname=f"ankle_angle{side}")
                     spec.add_sensor(name=f"esr_hinge_vel{side}", type=mujoco.mjtSensor.mjSENS_JOINTVEL,
                                     objtype=mujoco.mjtObj.mjOBJ_JOINT, objname=f"ankle_angle{side}")
-                # for side in self.prosthesis_side:
-                #     spec.add_sensor(
-                #         name=f"esr_hinge_pos{side}",
-                #         type=mujoco.mjtSensor.mjSENS_JOINTPOS,
-                #         objtype=mujoco.mjtObj.mjOBJ_JOINT,
-                #         objname=f"ankle_angle{side}"
-                #     )
-                #     spec.add_sensor(
-                #         name=f"esr_hinge_vel{side}",
-                #         type=mujoco.mjtSensor.mjSENS_JOINTVEL,
-                #         objtype=mujoco.mjtObj.mjOBJ_JOINT,
-                #         objname=f"ankle_angle{side}"
-                #     )
-                #     spec.add_sensor(
-                #         name=f"esr_hinge_torque{side}",
-                #         type=mujoco.mjtSensor.mjSENS_JOINTACTFRC,  # actual joint force/torque
-                #         objtype=mujoco.mjtObj.mjOBJ_JOINT,
-                #         objname=f"ankle_angle{side}"
-                #     )
         
         super().__init__(timestep=timestep, n_substeps=n_substeps,
                          spec=spec,
@@ -724,13 +707,13 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                         name=f"esr_rearfoot_COM{side}",
                         pos=rearfoot_body.ipos,
                         size=[0.01, 0.01, 0.01],
-                        rgba=[1, 1, 0, 1]  # gelb
+                        rgba=[1, 1, 0, 1]  # yellow
                     )
                     forefoot_body.add_site(
                         name=f"esr_forefoot_COM{side}",
                         pos=forefoot_body.ipos,
                         size=[0.01, 0.01, 0.01],
-                        rgba=[1, 1, 0, 1]  # gelb
+                        rgba=[1, 1, 0, 1]  # yellow
                     )
 
                     # Delete old Mimic-Site on calcn_r (kinematic invariant to ESR-Hinge) and create new on esr_forefoot_r to make hinge-movement is actually visible in the "Reward/Observation" section
@@ -1169,6 +1152,8 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                 forefoot_body = spec.find_body(f"esr_forefoot{side}")
 
                 if rearfoot_body:
+
+                # BOX CONTACT
                     rearfoot_body.add_geom(
                         name=f"esr_heel_contact{side}",
                         type=mujoco.mjtGeom.mjGEOM_BOX,
@@ -1178,7 +1163,22 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                         quat=[0.643,0,-0.766,0],        # Rotation same as talus in visualization
                         group=0
                     )
-                    
+
+                # CAPSULE CONTACT
+                    # R = 0.012
+
+                    # rearfoot_body.add_geom(
+                    #     name=f"esr_heel_contact{side}",
+                    #     type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+                    #     fromto=[
+                    #         -0.0409, -0.0498, -0.0676,   # p0
+                    #         -0.0548, -0.0498,  0.0112    # p1
+                    #     ],
+                    #     size=[R, 0.0, 0.0],
+                    #     rgba=[0.2, 0.8, 0.2, 0.5],
+                    #     group=0
+                    # )
+
                     rearfoot_body.add_site(
                             name=f"esr_heel_contact_COM{side}",
                             pos=[-0.051, -0.0538, -0.011],
@@ -1187,6 +1187,7 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                         )
 
                 if forefoot_body:
+                    # BOX CONTACT: ORIGINAL BOX FOR TOE CONTACT (FRONT EDGE AT -0.102)
                     forefoot_body.add_geom(
                         name=f"esr_toe_contact{side}",
                         type=mujoco.mjtGeom.mjGEOM_BOX,
@@ -1195,6 +1196,69 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                         rgba=[0.2, 0.8, 0.2, 0.5],
                         group=0
                     )
+                    
+                    # BOX CONTACT: LARGER BOX
+                    # forefoot_body.add_geom(
+                    #     name=f"esr_toe_contact{side}",
+                    #     type=mujoco.mjtGeom.mjGEOM_BOX,
+                    #     size=[0.04, 0.015, 0.04],
+                    #     pos=[0.005, -0.0275 + 0.015, -0.102], 
+                    #     rgba=[0.2, 0.8, 0.2, 0.5],
+                    #     group=0
+                    # )
+
+                    # SHORT BOX FOR TOE CONTACT (FRONT EDGE AT -0.142)
+                    # toe_len = 0.04                    
+                    # forefoot_body.add_geom(
+                    #     name=f"esr_toe_contact{side}",
+                    #     type=mujoco.mjtGeom.mjGEOM_BOX,
+                    #     size=[0.04, 0.008, toe_len / 2],
+                    #     pos=[0.005, -0.0195, -0.142 + toe_len / 2],
+                    #     rgba=[0.2, 0.8, 0.2, 0.5],
+                    #     group=0,
+                    # )
+
+                    # SHORT BOX FOR TOE CONTACT FURTHER BACK (FRONT EDGE AT -0.102)
+                    # toe_len = 0.04
+                    # forefoot_body.add_geom(
+                    #     name=f"esr_toe_contact{side}",
+                    #     type=mujoco.mjtGeom.mjGEOM_BOX,
+                    #     size=[0.04, 0.008, toe_len / 2],
+                    #     pos=[0.005, -0.0195, -0.062 - toe_len / 2],     
+                    #     rgba=[0.2, 0.8, 0.2, 0.5],
+                    #     group=0)
+
+                    # CAPSULE CONTACT
+                    # R = 0.012
+                    # y_bottom = -0.0195 - 0.008                      # = -0.0275, bottom edge of the previous box
+                    # y_c, z_c = y_bottom + R, -0.142 + R             # front edge: -0.142
+                    # forefoot_body.add_geom(
+                    #     name=f"esr_toe_contact{side}",
+                    #     type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+                    #     fromto=[0.005 - 0.04, y_c, z_c, 0.005 + 0.04, y_c, z_c],    
+                    #     size=[R, 0.0, 0.0],
+                    #     rgba=[0.2, 0.8, 0.2, 0.5], group=0)
+
+                    # CAPSULE CONTACT
+                    # forefoot_body.add_geom(
+                    #     name=f"esr_toe_contact{side}",
+                    #     type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+                    #     # fromto=[0.005 - 0.04, -0.0195, -0.134,
+                    #     #         0.005 + 0.04, -0.0195, -0.134],
+                    #     # size=[0.008, 0, 0],
+                    #     rgba=[0.2, 0.8, 0.2, 0.5],
+                    #     group=0,
+                    # )
+
+                    # ELLIPSOID CONTACT
+                    # forefoot_body.add_geom(
+                    #     name=f"esr_toe_contact{side}",
+                    #     type=mujoco.mjtGeom.mjGEOM_ELLIPSOID,
+                    #     size=[0.04, 0.012, 0.04],                 
+                    #     pos=[0.005, -0.0275 + 0.012, -0.142 + 0.04], 
+                    #     rgba=[0.2, 0.8, 0.2, 0.5],
+                    #     group=0,
+                    # )
 
                     forefoot_body.add_site(
                             name=f"esr_toe_contact_COM{side}",
@@ -1245,7 +1309,8 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                             spec.add_pair(
                                 geomname1="floor",
                                 geomname2=geom_name,
-                                solref=self.contact_geom_solref_prosthesis
+                                solref=self.contact_geom_solref_prosthesis,
+                                #solimp=self.contact_geom_solimp_prosthesis
                             )
         else:
             spec.add_pair(geomname1="floor", geomname2="foot_box_r", solref=self.contact_geom_solref)

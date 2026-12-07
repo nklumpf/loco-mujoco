@@ -11,7 +11,7 @@ import matplotlib.pyplot as plt
 from scipy.signal import savgol_filter
 from scipy.signal import find_peaks
 
-from analysis_core import (
+from old.analysis_core import (
     parse_args,
     rmse,
     compute_mean_std,
@@ -23,7 +23,7 @@ from analysis_core import (
     PHASE_SHIFT_PERCENT,
     BODY_MASS_KG)
 
-GRF_THRESHOLD = 150 # individual adjustments necessary
+GRF_THRESHOLD = 120 # individual adjustments necessary
 
 
 def compute_grf_threshold(body_mass_kg, bw_fraction=0.05):
@@ -73,7 +73,7 @@ def detect_events(contact):
 
 def detect_events_kinematic(foot_pos, pelvis_pos, axis=0):
     """
-    Kinematic HS/TO detection via foot‑pelvis relative motion.
+    Kinematic HS/TO detection via foot-pelvis relative motion.
     """
     rel = foot_pos[:, axis] - pelvis_pos[:, axis]
     hs, _ = find_peaks(rel, distance=20)
@@ -119,19 +119,99 @@ def compute_stance_swing_percent(hs, to):
     return np.array(stance_pct), np.array(swing_pct)
 
 
-def compute_step_length(foot_L, foot_R, hs_L, hs_R, axis=0):
+# ============================================================
+# Step length (heading-projected)
+def _alternating_events(hs_L, hs_R):
     """
-    Compute left/right step length using HS positions.
+    Merge left/right heel strikes into one time-ordered sequence and keep only
+    strictly alternating events (L, R, L, R, ...). If a side appears twice in a
+    row (missed or spurious contact), the later duplicate is dropped.
+    Returns list of (index, side) with side in {"L", "R"}.
     """
-    # Remove last HS because cycle incomplete
-    if len(hs_L) > 1:
-        hs_L = hs_L[:-1]
-    if len(hs_R) > 1:
-        hs_R = hs_R[:-1]
+    events = sorted([(int(i), "L") for i in hs_L] + [(int(i), "R") for i in hs_R])
+    alt = []
+    for idx, side in events:
+        if alt and alt[-1][1] == side:
+            continue
+        alt.append((idx, side))
+    return alt
 
-    # Left step = distance at RIGHT HS; Right step = distance at LEFT HS
-    left_steps  = [foot_R[hs, axis] - foot_L[hs, axis] for hs in hs_R]
-    right_steps = [foot_L[hs, axis] - foot_R[hs, axis] for hs in hs_L]
+
+def _local_heading(pelvis_xy, idx, window):
+    """
+    Unit walking-direction vector around sample idx from pelvis displacement
+    (centered window). Returns None if the pelvis barely moved.
+    """
+    i0 = max(0, idx - window)
+    i1 = min(len(pelvis_xy) - 1, idx + window)
+    d = pelvis_xy[i1] - pelvis_xy[i0]
+    n = np.linalg.norm(d)
+    if n < 1e-6:
+        return None
+    return d / n
+
+
+def compute_step_length(foot_L, foot_R, pelvis, hs_L, hs_R,
+                        mode="heading", plane_axes=(0, 1),
+                        heading_window=25, n_skip_start=4, n_skip_end=2):
+    """
+    Step length per heel strike, measured at the heel strike of the leading foot.
+
+    Convention: left step = distance between feet at LEFT heel strike
+    (left foot ahead of right foot), right step analogous.
+    The SI is unaffected by the naming convention.
+
+    Parameters
+    ----------
+    foot_L, foot_R : (N, 3) foot positions
+    pelvis         : (N, 3) pelvis positions (used for heading)
+    hs_L, hs_R     : heel-strike indices (NOT trimmed per side, trimming happens here)
+    mode           : "heading" -> projection onto local walking direction (recommended)
+                     "x"       -> only first plane axis (old behaviour)
+                     "euclid"  -> horizontal Euclidean distance (includes step width)
+    plane_axes     : the two horizontal axes, (0, 1) if z is up (MuJoCo default),
+                     (0, 2) if y is up
+    heading_window : half window in samples for the local heading estimate
+    n_skip_start/end : number of heel-strike EVENTS (both feet combined) to drop
+                     at start/end, replaces trim_cycles (2 strides = 4 events at start)
+
+    Returns
+    -------
+    left_steps, right_steps : np.ndarray
+    """
+    ax = list(plane_axes)
+    fL = np.asarray(foot_L)[:, ax]
+    fR = np.asarray(foot_R)[:, ax]
+    pel = np.asarray(pelvis)[:, ax]
+
+    events = _alternating_events(hs_L, hs_R)
+
+    # trim jointly so that left/right come from the same time span
+    if len(events) > n_skip_start + n_skip_end:
+        events = events[n_skip_start:len(events) - n_skip_end]
+    else:
+        print("WARNING: Not enough heel strikes to trim for step length.")
+
+    left_steps, right_steps = [], []
+
+    for idx, side in events:
+        # leading foot = foot that just touched down
+        lead, trail = (fL[idx], fR[idx]) if side == "L" else (fR[idx], fL[idx])
+        diff = lead - trail
+
+        if mode == "x":
+            step = diff[0]
+        elif mode == "euclid":
+            step = np.linalg.norm(diff)
+        elif mode == "heading":
+            h = _local_heading(pel, idx, heading_window)
+            if h is None:
+                continue
+            step = float(np.dot(diff, h))
+        else:
+            raise ValueError(f"Unknown mode: {mode}")
+
+        (left_steps if side == "L" else right_steps).append(step)
 
     return np.array(left_steps), np.array(right_steps)
 
@@ -204,6 +284,7 @@ def plot_step_length(left_steps, right_steps):
 def symmetry_index(left_value, right_value):
     """
     Compute symmetry index from two scalar values.
+    SI = |L - R| / (0.5 * (|L| + |R|)) * 100
     """
     denominator = (abs(left_value) + abs(right_value)) / 2.0
     if denominator < 1e-12:
@@ -369,7 +450,7 @@ def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None):
     results.append({"Metric": "Stride length symmetry index [%]", "Value": stride_si})
 
 
-    # GRF-based stance/swing phase and step langth 
+    # GRF-based stance/swing phase and step length
     if "grf_left" in df.columns and "grf_right" in df.columns:
         
         # Extract GRF
@@ -386,16 +467,14 @@ def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None):
             threshold = GRF_THRESHOLD
 
         # Contact masks
-        # contact_L = detect_contact(grf_L_smooth, GRF_THRESHOLD)
-        # contact_R = detect_contact(grf_R_smooth, GRF_THRESHOLD)
         contact_L = detect_contact_hysteresis(grf_L_smooth, threshold, threshold * 0.5)
         contact_R = detect_contact_hysteresis(grf_R_smooth, threshold, threshold * 0.5)
 
-        # Events
-        hs_L, to_L = detect_events(contact_L)
-        hs_R, to_R = detect_events(contact_R)
+        # Events (untrimmed; step length trims jointly, stance/swing trims per side)
+        hs_L_raw, to_L_raw = detect_events(contact_L)
+        hs_R_raw, to_R_raw = detect_events(contact_R)
 
-        # Kinematic events (Zeni et al.)
+        # Kinematic events (Zeni et al.), only for comparison
         foot_L_pos = df[["foot_left_x","foot_left_y","foot_left_z"]].values
         foot_R_pos = df[["foot_right_x","foot_right_y","foot_right_z"]].values
         pelvis_pos = df[["pelvis_x","pelvis_y","pelvis_z"]].values
@@ -403,22 +482,16 @@ def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None):
         hs_L_kin, to_L_kin = detect_events_kinematic(foot_L_pos, pelvis_pos)
         hs_R_kin, to_R_kin = detect_events_kinematic(foot_R_pos, pelvis_pos)
 
-        print("GRF vs kinematic HS left:", len(hs_L), len(hs_L_kin))
-        print("GRF vs kinematic HS right:", len(hs_R), len(hs_R_kin))
+        print("GRF vs kinematic HS left:", len(hs_L_raw), len(hs_L_kin))
+        print("GRF vs kinematic HS right:", len(hs_R_raw), len(hs_R_kin))
 
-        # Trim cycles
-        hs_L, to_L = trim_cycles(hs_L, to_L)
-        hs_R, to_R = trim_cycles(hs_R, to_R)
+        # Trim cycles (per side, for stance/swing)
+        hs_L, to_L = trim_cycles(hs_L_raw, to_L_raw)
+        hs_R, to_R = trim_cycles(hs_R_raw, to_R_raw)
     
         # Stance/Swing %
         stance_L, swing_L = compute_stance_swing_percent(hs_L, to_L)
         stance_R, swing_R = compute_stance_swing_percent(hs_R, to_R)
-    
-        # Step length
-        foot_L = df[["foot_left_x","foot_left_y","foot_left_z"]].values
-        foot_R = df[["foot_right_x","foot_right_y","foot_right_z"]].values
-        left_steps, right_steps = compute_step_length(foot_L, foot_R, hs_L, hs_R)
-
 
         print("\nGRF-based stance:")
         print(f"  Left stance %: {stance_L}")
@@ -436,20 +509,23 @@ def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None):
         print(f"  Std swing Left:   {np.std(swing_L):.2f}")
         print(f"  Std swing Right:  {np.std(swing_R):.2f}")
 
-        # Step length
+        # Step length: compare projection variants, use "heading" for the result
         foot_L = df[["foot_left_x","foot_left_y","foot_left_z"]].values
         foot_R = df[["foot_right_x","foot_right_y","foot_right_z"]].values
+        pelvis = df[["pelvis_x","pelvis_y","pelvis_z"]].values
 
-        # left_steps  = np.array([foot_L[h,0] - foot_R[h,0] for h in hs_L])
-        # right_steps = np.array([foot_R[h,0] - foot_L[h,0] for h in hs_R])
-        pelvis_x = df["pelvis_x"].values
-        foot_L_rel = foot_L[:,0] - pelvis_x
-        foot_R_rel = foot_R[:,0] - pelvis_x
+        print("\nGRF-based step length (SI by projection variant):")
+        for m in ("x", "heading", "euclid"):
+            l_s, r_s = compute_step_length(foot_L, foot_R, pelvis, hs_L_raw, hs_R_raw, mode=m)
+            si_m = symmetry_index(np.mean(l_s), np.mean(r_s))
+            print(f"  [{m:8s}] SI {si_m:6.2f} %  "
+                  f"(mean L {np.mean(l_s):.3f} m, mean R {np.mean(r_s):.3f} m, "
+                  f"n={len(l_s)}/{len(r_s)})")
 
-        left_steps = np.array([foot_R_rel[h] - foot_L_rel[h] for h in hs_R])
-        right_steps = np.array([foot_L_rel[h] - foot_R_rel[h] for h in hs_L])
+        left_steps, right_steps = compute_step_length(
+            foot_L, foot_R, pelvis, hs_L_raw, hs_R_raw, mode="heading")
 
-        print("\nGRF-based step length:")
+        print("\nStep length (heading-projected):")
         print(f"  Left step lengths:  {left_steps}")
         print(f"  Right step lengths: {right_steps}")
         print(f"  Mean Left step:     {np.mean(left_steps):.3f}")
@@ -476,8 +552,8 @@ def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None):
         # Debug Plots (shown only in plots-mode)
         args = parse_args()
         if args.plots:
-            plot_grf(grf_L_raw, grf_L_smooth, GRF_THRESHOLD, "GRF Left")
-            plot_grf(grf_R_raw, grf_R_smooth, GRF_THRESHOLD, "GRF Right")
+            plot_grf(grf_L_raw, grf_L_smooth, threshold, "GRF Left")
+            plot_grf(grf_R_raw, grf_R_smooth, threshold, "GRF Right")
 
             plot_contact_masks(contact_L, contact_R, "Contact mask left", "Contact mask right")
 
