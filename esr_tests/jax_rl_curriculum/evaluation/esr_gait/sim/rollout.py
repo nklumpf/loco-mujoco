@@ -310,7 +310,7 @@ def run_rollout(args) -> RawRollout:
         for side, names in GRF_BODY_NAMES.items()}
     
     # Position tracking for step length
-    POSITION_BODY_NAMES = {"pelvis": "pelvis", "foot_left": "calcn_l", "foot_right": right_bodies[0]}
+    POSITION_BODY_NAMES = {"pelvis": "pelvis", "foot_left": "talus_l", "foot_right": "talus_r"}
     position_body_ids = {key: get_body_id(mj_model, name) for key, name in POSITION_BODY_NAMES.items()}
 
     # =============================================================================

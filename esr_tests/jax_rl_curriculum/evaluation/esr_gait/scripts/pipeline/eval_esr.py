@@ -35,6 +35,28 @@ def main():
     p = postprocess_rollout(raw)
     m = raw.metadata
 
+    # --- TEMP: symmetry check of foot reference points ---
+    import mujoco, numpy as np
+    mj_model = m["mj_model"]                      # assumption: a plain mujoco.MjModel
+    mj_data = mujoco.MjData(mj_model)
+    mujoco.mj_forward(mj_model, mj_data)          # default qpos0; use your reset pose if that is not symmetric
+    def body_xpos(name):
+        return mj_data.xpos[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, name)]
+    names = [mujoco.mj_id2name(mj_model, mujoco.mjtObj.mjOBJ_BODY, i) for i in range(mj_model.nbody)]
+    print("foot bodies:", [n for n in names if n and any(k in n for k in ("talus", "calcn", "toes", "esr"))])
+    for base in ("talus", "calcn", "toes"):
+        try:
+            d = body_xpos(f"{base}_r") - body_xpos(f"{base}_l")
+            print(f"{base:6s} R-L (world xyz): {np.round(d, 3)}")
+        except Exception as e:
+            print(base, "failed:", e)
+    def xp(n): return mj_data.xpos[mujoco.mj_name2id(mj_model, mujoco.mjtObj.mjOBJ_BODY, n)]
+    used_right = "talus_r"
+    print("used pair  (right - left) x [m]:", round(xp(used_right)[0] - xp("talus_l")[0], 3))
+    print("calcn pair (right - left) x [m]:", round(xp("calcn_r")[0] - xp("calcn_l")[0], 3))
+    # --- END TEMP ---
+
+
     export_kwargs = dict(
         angle_deg=p["angle_deg"],
         moment=p["moment"],

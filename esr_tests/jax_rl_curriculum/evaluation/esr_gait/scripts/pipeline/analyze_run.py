@@ -602,7 +602,7 @@ def main():
     print(f"Saved plot data for LaTeX to: {os.path.join(plot_dir, 'plot_data')}")
     
     # === Symmetry analysis ===
-    symmetry_df = run_symmetry_analysis(df, cycle_left, cycle_right)
+    symmetry_df = run_symmetry_analysis(df, cycle_left, cycle_right, plot_dir=plot_dir)
     symmetry_csv_path = os.path.join(plot_dir, "symmetry_result.csv")
     symmetry_df.to_csv(symmetry_csv_path, index=False)
     print(f"Saved symmetry metrics to: {symmetry_csv_path}")

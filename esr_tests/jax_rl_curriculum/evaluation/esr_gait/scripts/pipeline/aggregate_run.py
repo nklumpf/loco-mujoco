@@ -1,72 +1,3 @@
-# """
-# Aggregate several independent training runs (one seed each).
-#     python -m esr_gait.scripts.pipeline.aggregate_run --runs_file groups/ESR_linear_P1.txt
-# Creation of aggregated plots (comparison, rom), *.csv files in plot_data for plotting in Latex as well as metrics and symmetry analysis in *.csv files
-#     ... --per_run     # additionally *_per_run.csv
-# """
-# import argparse
-# import os
-# import pandas as pd
-
-# from esr_gait.analysis.gait import get_plot_dir
-# from esr_gait.analysis.aggregate import (load_runs, aggregate_curves, warn_if_runs_identical,
-#                                          plot_aggregate_curves, aggregate_rom, aggregate_metrics,
-#                                          aggregate_symmetry)
-
-# def parse_runs_file(path):
-#     dirs, labels = [], []
-#     with open(path, encoding="utf-8") as f:
-#         for line in f:
-#             parts = line.split("#")[0].split()
-#             if parts:
-#                 dirs.append(parts[0])
-#                 labels.append(parts[1] if len(parts) > 1 else None)
-#     return dirs, labels
-
-# def main():
-#     p = argparse.ArgumentParser()
-#     p.add_argument("--name", default=None,
-#                    help="output folder name (default: name of the runs_file without .txt)")
-#     p.add_argument("--runs", nargs="*", default=[])
-#     p.add_argument("--labels", nargs="*", default=None)
-#     p.add_argument("--runs_file", default=None)
-#     p.add_argument("--per_run", action="store_true", help="write additionally *_per_run.csv")
-#     args = p.parse_args()
-
-#     name = args.name
-#     if name is None:
-#         if not args.runs_file:
-#             raise SystemExit("Either --name or --runs_file is required.")
-#         name = os.path.splitext(os.path.basename(args.runs_file))[0]
-
-#     dirs, labels = list(args.runs), list(args.labels or [None] * len(args.runs))
-#     if len(labels) != len(dirs):
-#         raise SystemExit("--labels must have exactly as many entries as --runs")
-#     if args.runs_file:
-#         d, l = parse_runs_file(args.runs_file)
-#         dirs += d
-#         labels += l
-#     labels = [l or f"run{i + 1}" for i, l in enumerate(labels)]
-#     if len(dirs) < 2:
-#         raise SystemExit("At least 2 Runs necessary.")
-
-#     out_dir = get_plot_dir("aggregate", None, name)         # -> plots/aggregate/<name>
-#     runs = load_runs(dirs, labels)
-
-#     agg_all = aggregate_curves(runs, out_dir)
-#     warn_if_runs_identical(agg_all)
-#     plot_aggregate_curves(agg_all, labels, out_dir)
-#     aggregate_rom(runs, out_dir, write_per_run=args.per_run)
-#     aggregate_metrics(runs, out_dir, write_per_run=args.per_run)
-#     aggregate_symmetry(runs, out_dir, write_per_run=args.per_run)
-
-#     pd.DataFrame({"label": labels, "run_dir": dirs}).to_csv(os.path.join(out_dir, "runs.csv"), index=False)
-#     print(f"\nFinished: {out_dir}")
-
-
-# if __name__ == "__main__":
-#     main()
-
 """
 Aggregate several independent training runs (one seed each).
     python -m esr_gait.scripts.pipeline.aggregate_run --runs_file groups/ESR_linear_P1.txt
@@ -95,6 +26,7 @@ from esr_gait.analysis.gait import get_plot_dir
 from esr_gait.analysis.aggregate import (load_runs, aggregate_curves, warn_if_runs_identical,
                                          plot_aggregate_curves, aggregate_rom, aggregate_metrics,
                                          aggregate_symmetry)
+from esr_gait.analysis.symmetry import symmetry_index, STEPS_DIR
 
 COLOR_PROSTHESIS = "#E69F00"
 POOLED_FILES = ("contact_times_per_step.csv", "contact_gait_diagram.csv")
@@ -248,6 +180,100 @@ def aggregate_socket(dirs, labels, out_dir):
     print(f"socket joint: {len(per_run)} runs aggregated -> {out_dir}")
 
 
+
+STEP_HIST_METRICS = ["step_length", "stance_time", "swing_time"]   # histograms + point plots
+STEP_SI_METRICS = STEP_HIST_METRICS + ["stance_pct", "swing_pct"]  # SI table additionally
+N_BINS = 15
+METRIC_LABELS = {"step_length": ("Step length", "m"), "stance_time": ("Stance time", "s"),
+                 "swing_time": ("Swing time", "s"), "stance_pct": ("Stance phase", r"\%"),
+                 "swing_pct": ("Swing phase", r"\%")}
+
+
+def aggregate_symmetry_steps(dirs, labels, out_dir):
+    """Per-step symmetry data (symmetry_steps.csv of every run) aggregated over runs/seeds.
+
+    Writes to <out_dir>/symmetry_data/:
+        symmetry_si_seeds.csv        SI + left/right mean per seed and metric
+        symmetry_si_summary.csv      mean +- SD over seeds (SI, left, right) + label, unit
+        symmetry_points_<metric>.csv mean +- SD over all pooled steps, left (x=0) / right (x=1)
+        symmetry_hist_<metric>.csv   edge, left, right = share of steps [%], every seed weighted equally
+    """
+    frames = []
+    for d, lab in zip(dirs, labels):
+        for base in (d, os.path.join("plots", d)):
+            p = os.path.join(base, STEPS_DIR, "symmetry_steps.csv")
+            if os.path.isfile(p):
+                part = pd.read_csv(p)
+                part["seed"] = lab
+                frames.append(part)
+                break
+        else:
+            print(f"WARNING symmetry steps: no symmetry_steps.csv for {lab} (run analyze_run first)")
+    if len(frames) < 2:
+        print("symmetry steps: fewer than 2 runs with data -> skipped")
+        return
+    steps = pd.concat(frames, ignore_index=True)
+
+    data_dir = os.path.join(out_dir, STEPS_DIR)
+    os.makedirs(data_dir, exist_ok=True)
+
+    # --- SI per seed, then mean +- SD over seeds
+    rows = []
+    for metric in STEP_SI_METRICS:
+        for seed, g in steps[steps["metric"] == metric].groupby("seed"):
+            l = g.loc[g["side"] == "left", "value"].mean()
+            r = g.loc[g["side"] == "right", "value"].mean()
+            rows.append({"metric": metric, "seed": seed, "mean_left": l, "mean_right": r,
+                         "SI_percent": symmetry_index(l, r),
+                         "abs_diff": abs(l - r)})
+    si = pd.DataFrame(rows)
+    si.to_csv(os.path.join(data_dir, "symmetry_si_seeds.csv"), index=False, float_format="%.6g")
+
+        # one file per metric with the SI / abs. difference of every seed
+    for metric in STEP_SI_METRICS:
+        s = si[si["metric"] == metric].reset_index(drop=True)
+        s.insert(0, "idx", np.arange(1, len(s) + 1))
+        s.to_csv(os.path.join(data_dir, f"symmetry_seeds_{metric}.csv"), index=False, float_format="%.6g")
+
+    # wide table: SI per seed + mean (no SD, with n = 3 the single values are more honest)
+    wide = si.pivot(index="metric", columns="seed", values="SI_percent").reindex(STEP_HIST_METRICS)
+    wide.columns = [f"s{i + 1}" for i in range(wide.shape[1])]
+    wide["mean"] = wide.mean(axis=1)
+    wide.insert(0, "label", [METRIC_LABELS[k][0] for k in wide.index])
+    wide.to_csv(os.path.join(data_dir, "symmetry_si_table.csv"), index=False, float_format="%.6g")
+    # NEW END
+
+    summary = (si.groupby("metric", sort=False)
+               .agg(SI_mean=("SI_percent", "mean"), SI_std=("SI_percent", "std"),
+                    diff_mean=("abs_diff", "mean"), diff_std=("abs_diff", "std"),
+                    left_mean=("mean_left", "mean"), left_std=("mean_left", "std"),
+                    right_mean=("mean_right", "mean"), right_std=("mean_right", "std"),
+                    n_seeds=("seed", "nunique")).reset_index())
+    summary["label"] = summary["metric"].map(lambda k: METRIC_LABELS[k][0])
+    summary.to_csv(os.path.join(data_dir, "symmetry_si_summary.csv"), index=False, float_format="%.6g")
+    print(summary.to_string(index=False))
+
+    # --- mean +- SD over all pooled steps, one file per metric (point/errorbar plots)
+    for metric in STEP_HIST_METRICS:
+        m = steps[steps["metric"] == metric]
+        pts = []
+        for x, side in ((0, "left"), (1, "right")):
+            v = m.loc[m["side"] == side, "value"]
+            pts.append({"x": x, "side": side, "mean": v.mean(), "sd": v.std(), "n": len(v)})
+        pd.DataFrame(pts).to_csv(os.path.join(data_dir, f"symmetry_points_{metric}.csv"),
+                                 index=False, float_format="%.6g")
+
+
+    for _, row in summary.iterrows():
+            metric = row["metric"]
+            pd.DataFrame([
+                {"x": 0,
+                "side": "left",
+                "diff_mean": row["diff_mean"],
+                "diff_sd": row["diff_std"],
+                "n": row["n_seeds"]}]).to_csv(os.path.join(data_dir, f"symmetry_diff_{metric}.csv"), index=False, float_format="%.6g")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--name", default=None,
@@ -285,6 +311,7 @@ def main():
     aggregate_metrics(runs, out_dir, write_per_run=args.per_run)
     aggregate_symmetry(runs, out_dir, write_per_run=args.per_run)
     aggregate_socket(dirs, labels, out_dir)
+    aggregate_symmetry_steps(dirs, labels, out_dir)
 
     pd.DataFrame({"label": labels, "run_dir": dirs}).to_csv(os.path.join(out_dir, "runs.csv"), index=False)
     print(f"\nFinished: {out_dir}")

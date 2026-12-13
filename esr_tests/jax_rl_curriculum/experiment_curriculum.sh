@@ -1,10 +1,10 @@
-for SEED in 0 1 2; do
+for SEED in 0; do
     echo "=== Seed $SEED: Stage P1 ==="
     # Create a temporary file to store the script's output
     OUTPUT_FILE=$(mktemp)
 
     # Run the first script and redirect all its output to the temporary file
-    python experiment.py --config-name conf_P1_SACH +experiment.seed=$SEED > "$OUTPUT_FILE"
+    python experiment.py --config-name conf_P1 +experiment.seed=$SEED > "$OUTPUT_FILE"
 
     # Display the script's full output to the console for you to see all prints
     cat "$OUTPUT_FILE"
@@ -22,7 +22,7 @@ for SEED in 0 1 2; do
     fi
 
     echo "=== Seed $SEED: Stage P2 (checkpoint: $SAVE_PATH) ==="
-    python experiment.py --config-name conf_P2_SACH \
+    python experiment.py --config-name conf_P2 \
         +experiment.seed=$SEED \
         checkpoint_path="$SAVE_PATH"
 done

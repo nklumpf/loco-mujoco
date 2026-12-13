@@ -12,6 +12,8 @@ from esr_gait.analysis.metrics import rmse
 from esr_gait.analysis.gait import compute_mean_std, compute_rom_stats, per_kg, should_flip, apply_phase_shift, parse_args
 from esr_gait.analysis.ground_contact import smooth_grf, compute_grf_threshold, detect_contact_hysteresis, detect_events, trim_cycles, detect_events_kinematic
 
+STEPS_DIR = "symmetry_data" 
+
 
 def compute_stance_swing_percent(hs, to):
     """
@@ -36,6 +38,34 @@ def compute_stance_swing_percent(hs, to):
 
     return np.array(stance_pct), np.array(swing_pct)
 
+
+def compute_stance_swing_time(hs, to, t):
+    """Stance/swing duration in seconds per gait cycle (same logic as compute_stance_swing_percent)."""
+    stance_s, swing_s = [], []
+    for i in range(len(hs) - 1):
+        cand = to[(to > hs[i]) & (to < hs[i + 1])]
+        if len(cand) == 0:
+            continue
+        stance_s.append(t[cand[0]] - t[hs[i]])
+        swing_s.append(t[hs[i + 1]] - t[cand[0]])
+    return np.array(stance_s), np.array(swing_s)
+
+
+def save_step_data(plot_dir, entries):
+    """
+    entries: list of (metric, side, values, unit).
+    Writes <plot_dir>/<STEPS_DIR>/symmetry_steps.csv in long format (one row per step).
+    """
+    rows = []
+    for metric, side, values, unit in entries:
+        for k, v in enumerate(values):
+            rows.append({"metric": metric, "side": side, "step_idx": k,
+                         "value": float(v), "unit": unit})
+    out_dir = os.path.join(plot_dir, STEPS_DIR)
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "symmetry_steps.csv")
+    pd.DataFrame(rows).to_csv(path, index=False)
+    print(f"Saved per-step symmetry data to: {path}")
 
 # ============================================================
 # Step length (heading-projected)
@@ -294,7 +324,7 @@ def _phase_shift_for(col, side):
 # ============================================================
 # MAIN SYMMETRY FUNCTION
 
-def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None):
+def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None, plot_dir=None):
     """
     Full left/right symmetry analysis: temporal, curves, ROM, stride length, and GRF-based metrics.
     """
@@ -449,7 +479,15 @@ def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None):
         print(f"  Std Left step:      {np.std(left_steps):.3f}")
         print(f"  Std Right step:     {np.std(right_steps):.3f}")
 
+        t = df["sim_time"].values
+        ev = _alternating_events(hs_L_raw, hs_R_raw)[4:-2]       # same trimming as compute_step_length
+        for (i0, s0), (i1, s1) in zip(ev[:-1], ev[1:]):
+            print(f"{s0}->{s1}: step time {t[i1] - t[i0]:.3f} s")
 
+        print(np.mean(left_steps) + np.mean(right_steps))
+        print(compute_stride_length_pelvis(df, cycle_left)[0], compute_stride_length_pelvis(df, cycle_right)[0])
+
+        
         # Symmetry indices
         stance_si = symmetry_index(np.mean(stance_L), np.mean(stance_R))
         swing_si  = symmetry_index(np.mean(swing_L), np.mean(swing_R))
@@ -460,6 +498,31 @@ def run_symmetry_analysis(df, cycle_left, cycle_right, body_mass_kg=None):
         print(f"  Stance symmetry index:      {stance_si:.2f} %")
         print(f"  Swing symmetry index:       {swing_si:.2f} %")
         print(f"  Step length symmetry index: {step_si:.2f} %")
+
+
+        # Per-step absolute values (histograms / aggregation over seeds)
+        entries = [
+            ("step_length", "left",  left_steps,  "m"),
+            ("step_length", "right", right_steps, "m"),
+            ("stance_pct",  "left",  stance_L,    "%"),
+            ("stance_pct",  "right", stance_R,    "%"),
+            ("swing_pct",   "left",  swing_L,     "%"),
+            ("swing_pct",   "right", swing_R,     "%"),
+        ]
+        if "sim_time" in df.columns:
+            t = df["sim_time"].values
+            stance_L_s, swing_L_s = compute_stance_swing_time(hs_L, to_L, t)
+            stance_R_s, swing_R_s = compute_stance_swing_time(hs_R, to_R, t)
+            entries += [
+                ("stance_time", "left",  stance_L_s, "s"),
+                ("stance_time", "right", stance_R_s, "s"),
+                ("swing_time",  "left",  swing_L_s,  "s"),
+                ("swing_time",  "right", swing_R_s,  "s"),
+            ]
+        else:
+            print("WARNING: no sim_time column, stance/swing durations in s not saved.")
+        if plot_dir is not None:
+            save_step_data(plot_dir, entries)
 
 
         # Add to results
