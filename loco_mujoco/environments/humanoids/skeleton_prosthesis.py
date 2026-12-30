@@ -1187,15 +1187,15 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                         )
 
                 if forefoot_body:
-                    # BOX CONTACT: ORIGINAL BOX FOR TOE CONTACT (FRONT EDGE AT -0.102)
-                    forefoot_body.add_geom(
-                        name=f"esr_toe_contact{side}",
-                        type=mujoco.mjtGeom.mjGEOM_BOX,
-                        size=[0.04, 0.008, 0.04],
-                        pos=[0.005, -0.0195, -0.102], 
-                        rgba=[0.2, 0.8, 0.2, 0.5],
-                        group=0
-                    )
+                    # BOX CONTACT: ORIGINAL BOX FOR TOE CONTACT -> FOR ANALYSIS
+                    # forefoot_body.add_geom(
+                    #     name=f"esr_toe_contact{side}",
+                    #     type=mujoco.mjtGeom.mjGEOM_BOX,
+                    #     size=[0.04, 0.008, 0.04],
+                    #     pos=[0.005, -0.0195, -0.102], 
+                    #     rgba=[0.2, 0.8, 0.2, 0.5],
+                    #     group=0
+                    # )
                     
                     # BOX CONTACT: LARGER BOX
                     # forefoot_body.add_geom(
@@ -1239,18 +1239,18 @@ class MjxSkeletonMuscleProsthesis(MjxSkeletonMuscle):
                     #     size=[R, 0.0, 0.0],
                     #     rgba=[0.2, 0.8, 0.2, 0.5], group=0)
 
-                    # CAPSULE CONTACT
-                    # forefoot_body.add_geom(
-                    #     name=f"esr_toe_contact{side}",
-                    #     type=mujoco.mjtGeom.mjGEOM_CAPSULE,
-                    #     # fromto=[0.005 - 0.04, -0.0195, -0.134,
-                    #     #         0.005 + 0.04, -0.0195, -0.134],
-                    #     # size=[0.008, 0, 0],
-                    #     rgba=[0.2, 0.8, 0.2, 0.5],
-                    #     group=0,
-                    # )
+                    # CAPSULE CONTACT -> FOR ANALYSIS
+                    forefoot_body.add_geom(
+                        name=f"esr_toe_contact{side}",
+                        type=mujoco.mjtGeom.mjGEOM_CAPSULE,
+                        fromto=[0.005 - 0.04, -0.0195, -0.134,
+                                0.005 + 0.04, -0.0195, -0.134],
+                        size=[0.008, 0, 0],
+                        rgba=[0.2, 0.8, 0.2, 0.5],
+                        group=0,
+                    )
 
-                    # ELLIPSOID CONTACT
+                    # ELLIPSOID CONTACT -> FOR ANALYSIS
                     # forefoot_body.add_geom(
                     #     name=f"esr_toe_contact{side}",
                     #     type=mujoco.mjtGeom.mjGEOM_ELLIPSOID,

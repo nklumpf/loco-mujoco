@@ -1,0 +1,4 @@
+# CAPSULE CONTACT, ESR linear, pistoning: +-0.003, Phase 2, 3 Seeds
+plots/ESR/linear/2026-11-26/19-31-45  # seed 1
+plots/ESR/linear/2026-12-17/19-10-03  # seed 2
+plots/ESR/linear/2026-12-18/06-17-59  # seed 3

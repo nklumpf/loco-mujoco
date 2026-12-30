@@ -1,0 +1,4 @@
+# ELLIPSOID CONTACT, ESR linear, pistoning: +-0.003, Phase 2, 3 Seeds
+plots/ESR/linear/2026-11-26/02-03-25  # seed 1
+plots/ESR/linear/2026-12-16/06-06-56  # seed 2
+plots/ESR/linear/2026-12-16/16-53-39  # seed 3

@@ -1,4 +1,4 @@
-for SEED in 0; do
+for SEED in 1 2; do
     echo "=== Seed $SEED: Stage P1 ==="
     # Create a temporary file to store the script's output
     OUTPUT_FILE=$(mktemp)
